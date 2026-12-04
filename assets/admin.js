@@ -1,0 +1,2279 @@
+/* ==========================================================================
+   Eva's Touch — Dashboard
+   API : /api/admin/* (Bearer token) + /api/product
+   ========================================================================== */
+
+(function () {
+  'use strict';
+
+  const params = new URLSearchParams(window.location.search);
+  const LOCAL_HOSTS = ['localhost', '127.0.0.1', '0.0.0.0'];
+  const API_BASE =
+    params.get('api') ||
+    window.EVA_ADMIN_API ||
+    (LOCAL_HOSTS.includes(window.location.hostname)
+      ? 'http://localhost:3000'
+      : 'https://eva-touch-cod-backend-jh4e.onrender.com');
+  const API = API_BASE.replace(/\/$/, '') + '/api';
+  const TOKEN_KEY = 'eva_admin_token';
+  const STATUSES = ['nouvelle', 'confirmée', 'expédiée', 'livrée', 'annulée'];
+  const PERIODS = {
+    today: "Aujourd'hui",
+    '7d': '7 derniers jours',
+    '30d': '30 derniers jours',
+    all: 'Tout l’historique',
+    custom: 'Période personnalisée',
+  };
+
+  const $ = (selector, scope) => (scope || document).querySelector(selector);
+  const $$ = (selector, scope) =>
+    Array.from((scope || document).querySelectorAll(selector));
+
+  const admin = {
+    token: localStorage.getItem(TOKEN_KEY) || '',
+    data: null,
+    section: 'dashboard',
+    period: '30d',
+    customFrom: '',
+    customTo: '',
+    orderStatus: 'all',
+    orderSearch: '',
+    messageFilter: 'all',
+    loading: false,
+  };
+
+  /* ------------------------------------------------------------------ */
+  /* Utilitaires                                                         */
+  /* ------------------------------------------------------------------ */
+
+  function esc(value) {
+    return String(value == null ? '' : value)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function money(value, currency) {
+    const number = Number(value) || 0;
+    return (
+      number.toLocaleString('fr-FR', { maximumFractionDigits: 0 }) +
+      ' ' +
+      (currency || (admin.data && admin.data.settings.currency) || 'DZD')
+    );
+  }
+
+  function localDayKey(date) {
+    const value = date instanceof Date ? date : new Date(date);
+    if (Number.isNaN(value.getTime())) return '';
+    return [
+      value.getFullYear(),
+      String(value.getMonth() + 1).padStart(2, '0'),
+      String(value.getDate()).padStart(2, '0'),
+    ].join('-');
+  }
+
+  function shortDate(iso) {
+    if (!iso) return '—';
+    const date = new Date(iso);
+    if (Number.isNaN(date.getTime())) return '—';
+    return date.toLocaleDateString('fr-FR', {
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+    });
+  }
+
+  function dateTime(iso) {
+    if (!iso) return '—';
+    const date = new Date(iso);
+    if (Number.isNaN(date.getTime())) return '—';
+    return (
+      date.toLocaleDateString('fr-FR', { day: '2-digit', month: 'short' }) +
+      ' · ' +
+      date.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })
+    );
+  }
+
+  function timeAgo(iso) {
+    if (!iso) return '';
+    const diff = Date.now() - new Date(iso).getTime();
+    if (!Number.isFinite(diff)) return '';
+    const minutes = Math.round(diff / 60000);
+    if (minutes < 1) return "à l'instant";
+    if (minutes < 60) return `il y a ${minutes} min`;
+    const hours = Math.round(minutes / 60);
+    if (hours < 24) return `il y a ${hours} h`;
+    const days = Math.round(hours / 24);
+    if (days < 31) return `il y a ${days} j`;
+    return shortDate(iso);
+  }
+
+  function norm(value) {
+    return String(value || '')
+      .replace(/[\s\uFE0F]/g, '')
+      .toLowerCase();
+  }
+
+  function digits(value) {
+    return String(value || '').replace(/\D/g, '');
+  }
+
+  function initials(name) {
+    return String(name || '?')
+      .trim()
+      .split(/\s+/)
+      .slice(0, 2)
+      .map((part) => part[0] || '')
+      .join('')
+      .toUpperCase();
+  }
+
+  function statusBadge(status) {
+    const value = STATUSES.includes(status) ? status : 'nouvelle';
+    return `<span class="status-badge ${esc(value)}">${esc(value)}</span>`;
+  }
+
+  function stockBadge(stock, threshold) {
+    if (stock === null || stock === undefined) {
+      return '<span class="stock-badge">non synchronisé</span>';
+    }
+    if (Number(stock) <= 0) {
+      return '<span class="stock-badge out">épuisé</span>';
+    }
+    if (Number(stock) <= (threshold || 5)) {
+      return `<span class="stock-badge low">${stock} restants</span>`;
+    }
+    return `<span class="stock-badge ok">${stock} en stock</span>`;
+  }
+
+  function locationParts(raw) {
+    const text = String(raw || '');
+    const match = text.match(/^(.*?)\s*\(([\s\S]*)\)\s*$/);
+    const head = match ? match[1] : text;
+    const detail = match ? match[2].trim() : '';
+    const parts = head.split(' - ').map((part) => part.trim()).filter(Boolean);
+    return {
+      wilaya: parts[1] || parts[0] || '',
+      commune: parts.slice(2).join(' - ') || '',
+      detail,
+    };
+  }
+
+  function toast(message, type) {
+    const holder = $('#adminToasts');
+    if (!holder) return;
+    const el = document.createElement('div');
+    el.className = 'admin-toast' + (type === 'error' ? ' error' : '');
+    el.innerHTML = `<svg class="icon"><use href="#${
+      type === 'error' ? 'a-alert' : 'a-check'
+    }"></use></svg><span>${esc(message)}</span>`;
+    holder.appendChild(el);
+    setTimeout(() => {
+      el.classList.add('out');
+      setTimeout(() => el.remove(), 320);
+    }, 3800);
+  }
+
+  async function copyValue(value) {
+    const text = String(value || '');
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      const area = document.createElement('textarea');
+      area.value = text;
+      document.body.appendChild(area);
+      area.select();
+      try {
+        document.execCommand('copy');
+      } catch {
+        /* ignore */
+      }
+      area.remove();
+    }
+    toast('Copié ✓');
+  }
+
+  function openModal(html, wide) {
+    $('#adminModalContent').innerHTML = html;
+    $('#adminModal').classList.toggle('wide', Boolean(wide));
+    $('#adminModalOverlay').classList.add('open');
+    document.body.style.overflow = 'hidden';
+  }
+
+  function closeModal() {
+    $('#adminModalOverlay').classList.remove('open');
+    document.body.style.overflow = '';
+  }
+
+  let confirmResolve = null;
+  function confirmAction(options) {
+    const opts = options || {};
+    return new Promise((resolve) => {
+      confirmResolve = resolve;
+      $('#adminConfirmTitle').textContent = opts.title || 'Confirmer l’action';
+      $('#adminConfirmMessage').textContent = opts.message || '';
+      $('#adminConfirmOk').textContent = opts.ok || 'Confirmer';
+      $('#adminConfirmIcon').classList.toggle('danger', Boolean(opts.danger));
+      $('#adminConfirmOverlay').classList.add('open');
+    });
+  }
+  function resolveConfirm(value) {
+    if (!confirmResolve) return;
+    $('#adminConfirmOverlay').classList.remove('open');
+    const resolve = confirmResolve;
+    confirmResolve = null;
+    resolve(value);
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* API                                                                 */
+  /* ------------------------------------------------------------------ */
+
+  function authHeaders(extra) {
+    const headers = Object.assign(
+      { 'Content-Type': 'application/json' },
+      extra || {}
+    );
+    if (admin.token) headers.Authorization = 'Bearer ' + admin.token;
+    return headers;
+  }
+
+  async function api(path, options) {
+    const opts = options || {};
+    let response;
+    try {
+      response = await fetch(API + path, {
+        method: opts.method || 'GET',
+        headers: authHeaders(opts.headers),
+        body: opts.body ? JSON.stringify(opts.body) : undefined,
+        cache: 'no-store',
+      });
+    } catch (error) {
+      throw new Error(
+        'Impossible de joindre le serveur. Vérifiez votre connexion et l’URL de l’API.'
+      );
+    }
+
+    const text = await response.text();
+    let data = {};
+    try {
+      data = text ? JSON.parse(text) : {};
+    } catch {
+      data = {};
+    }
+
+    if (response.status === 401 && path !== '/admin/login') {
+      setLoggedOut();
+      throw new Error('Session expirée, reconnectez-vous.');
+    }
+    if (!response.ok) {
+      throw new Error(
+        data.error ||
+          data.message ||
+          `Erreur ${response.status} (${response.statusText}).`
+      );
+    }
+    return data;
+  }
+
+  function setLoggedOut() {
+    admin.token = '';
+    admin.data = null;
+    localStorage.removeItem(TOKEN_KEY);
+    $('#appView').hidden = true;
+    $('#loginView').style.display = '';
+    document.body.style.overflow = '';
+  }
+
+  function setLoggedIn() {
+    $('#loginView').style.display = 'none';
+    $('#appView').hidden = false;
+  }
+
+  async function loadData(silent) {
+    if (!admin.token) return;
+    if (!silent) {
+      admin.loading = true;
+      if (admin.section === 'dashboard') {
+        $('#adminContent').innerHTML =
+          '<div class="admin-empty"><div class="empty-illu"><svg class="icon"><use href="#a-refresh"></use></svg></div><h3>Chargement…</h3><p>Récupération des commandes et du stock.</p></div>';
+      }
+    }
+    try {
+      admin.data = await api('/admin/bootstrap');
+      render();
+      updateChrome();
+    } catch (error) {
+      toast(error.message, 'error');
+      if (!admin.data) {
+        $('#adminContent').innerHTML = errorState(error.message);
+      }
+    } finally {
+      admin.loading = false;
+    }
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Données                                                             */
+  /* ------------------------------------------------------------------ */
+
+  function orders() {
+    return (admin.data && admin.data.orders) || [];
+  }
+
+  function settings() {
+    return (admin.data && admin.data.settings) || {};
+  }
+
+  function product() {
+    return (admin.data && admin.data.product) || { variants: [] };
+  }
+
+  function stockState() {
+    return (admin.data && admin.data.stock) || {
+      rows: [],
+      orphanRows: [],
+      total: 0,
+      low: 0,
+      threshold: 5,
+      synced: false,
+      error: '',
+    };
+  }
+
+  function messages() {
+    return (admin.data && admin.data.messages) || [];
+  }
+
+  function promos() {
+    return (admin.data && admin.data.promos) || [];
+  }
+
+  function bounds() {
+    const now = new Date();
+    const end = new Date(now);
+    end.setHours(23, 59, 59, 999);
+    if (admin.period === 'all') return { from: null, to: null, label: PERIODS.all };
+    if (admin.period === 'custom') {
+      const from = admin.customFrom ? new Date(admin.customFrom + 'T00:00:00') : null;
+      const to = admin.customTo ? new Date(admin.customTo + 'T23:59:59') : null;
+      return {
+        from,
+        to,
+        label:
+          (admin.customFrom ? shortDate(admin.customFrom) : '…') +
+          ' → ' +
+          (admin.customTo ? shortDate(admin.customTo) : '…'),
+      };
+    }
+    const start = new Date(now);
+    if (admin.period === 'today') start.setHours(0, 0, 0, 0);
+    else if (admin.period === '7d') start.setDate(start.getDate() - 6), start.setHours(0, 0, 0, 0);
+    else start.setDate(start.getDate() - 29), start.setHours(0, 0, 0, 0);
+    return { from: start, to: end, label: PERIODS[admin.period] };
+  }
+
+  function inRange(order) {
+    const { from, to } = bounds();
+    if (!order.date) return !from && !to;
+    const time = new Date(order.date).getTime();
+    if (from && time < from.getTime()) return false;
+    if (to && time > to.getTime()) return false;
+    return true;
+  }
+
+  function periodOrders() {
+    return orders().filter(inRange);
+  }
+
+  function stats() {
+    const list = periodOrders();
+    const active = list.filter((order) => order.status !== 'annulée');
+    const revenue = active.reduce((sum, order) => sum + (Number(order.total) || 0), 0);
+    const average = active.length ? revenue / active.length : 0;
+    const delivered = active.filter((order) => order.status === 'livrée');
+    const deliveredRevenue = delivered.reduce(
+      (sum, order) => sum + (Number(order.total) || 0),
+      0
+    );
+    const newOrders = list.filter((order) => order.status === 'nouvelle').length;
+    const stock = stockState();
+    return {
+      list,
+      active,
+      revenue,
+      average,
+      delivered,
+      deliveredRevenue,
+      newOrders,
+      stock,
+    };
+  }
+
+  function orderStatusCounts() {
+    const counts = {};
+    STATUSES.forEach((status) => (counts[status] = 0));
+    periodOrders().forEach((order) => {
+      if (counts[order.status] === undefined) counts[order.status] = 0;
+      counts[order.status] += 1;
+    });
+    return counts;
+  }
+
+  function findOrder(row) {
+    return orders().find((order) => String(order.row) === String(row));
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Rendu global                                                        */
+  /* ------------------------------------------------------------------ */
+
+  const SECTION_META = {
+    dashboard: ['Tableau de bord', 'Vue d’ensemble d’Eva’s Touch.'],
+    orders: ['Commandes', 'Suivez, filtrez et mettez à jour les commandes.'],
+    messages: ['Boîte de réception', 'Les messages reçus depuis la boutique.'],
+    product: ['Produit', 'Nom, prix, photos et variantes de la boutique.'],
+    stock: ['Stock & variantes', 'Quantités synchronisées avec Google Sheets.'],
+    promos: ['Codes promo', 'Créez et gérez vos codes de réduction.'],
+    settings: ['Réglages', 'Boutique, sécurité et sauvegarde.'],
+  };
+
+  function updateChrome() {
+    const meta = SECTION_META[admin.section] || SECTION_META.dashboard;
+    $('#pageTitle').textContent = meta[0];
+    $('#pageSubtitle').textContent = meta[1];
+    $$('.side-link[data-section]').forEach((link) => {
+      link.classList.toggle('active', link.dataset.section === admin.section);
+    });
+
+    const newOrders = orders().filter((order) => order.status === 'nouvelle').length;
+    const newMessages = messages().filter((message) => !message.read).length;
+    const ordersPill = $('#sideOrdersCount');
+    const messagesPill = $('#sideMessagesCount');
+    ordersPill.hidden = !newOrders;
+    ordersPill.textContent = newOrders;
+    messagesPill.hidden = !newMessages;
+    messagesPill.textContent = newMessages;
+  }
+
+  function render() {
+    if (!admin.data) return;
+    if (admin.section === 'dashboard') renderDashboard();
+    else if (admin.section === 'orders') renderOrders();
+    else if (admin.section === 'messages') renderMessages();
+    else if (admin.section === 'product') renderProduct();
+    else if (admin.section === 'stock') renderStock();
+    else if (admin.section === 'promos') renderPromos();
+    else if (admin.section === 'settings') renderSettings();
+    updateChrome();
+  }
+
+  function errorState(message) {
+    return `<div class="admin-empty"><div class="empty-illu"><svg class="icon"><use href="#a-alert"></use></svg></div><h3>Connexion impossible</h3><p>${esc(
+      message || 'Vérifiez le serveur et réessayez.'
+    )}</p><button class="btn btn-gold" data-action="refresh">Réessayer</button></div>`;
+  }
+
+  function sheetsBanner() {
+    const status = admin.data && admin.data.status && admin.data.status.sheets;
+    if (status && !status.configured) {
+      return `<div class="info-banner error"><svg class="icon"><use href="#a-alert"></use></svg><div><strong>Google Sheets non configuré.</strong> Les commandes et le stock ne peuvent pas être lus. ${esc(
+        status.error || ''
+      )}</div></div>`;
+    }
+    if (admin.data && admin.data.ordersError) {
+      return `<div class="info-banner error"><svg class="icon"><use href="#a-alert"></use></svg><div><strong>Lecture des commandes impossible.</strong> ${esc(
+        admin.data.ordersError
+      )}</div></div>`;
+    }
+    return '';
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Tableau de bord                                                     */
+  /* ------------------------------------------------------------------ */
+
+  function renderDashboard() {
+    const s = stats();
+    const stock = s.stock;
+    const counts = orderStatusCounts();
+    const recent = s.list.slice(0, 6);
+    const threshold = Number(settings().lowStockThreshold) || stock.threshold || 5;
+    const lowRows = (stock.rows || [])
+      .filter((row) => Number(row.stock) <= threshold)
+      .sort((a, b) => a.stock - b.stock)
+      .slice(0, 6);
+    const variantByName = {};
+    (product().variants || []).forEach((variant) => {
+      variantByName[norm(variant.name)] = variant;
+    });
+
+    $('#adminContent').innerHTML = `
+      ${sheetsBanner()}
+      <div class="page-greeting">
+        <div>
+          <h2>Bonjour 🌸</h2>
+          <p>Voici l’activité de la boutique sur la période sélectionnée.</p>
+        </div>
+        <div class="period-picker">
+          <select class="admin-select" id="periodSelect" aria-label="Période">
+            ${Object.keys(PERIODS)
+              .map(
+                (key) =>
+                  `<option value="${key}" ${
+                    admin.period === key ? 'selected' : ''
+                  }>${esc(PERIODS[key])}</option>`
+              )
+              .join('')}
+          </select>
+        </div>
+      </div>
+
+      <div class="stat-grid">
+        <article class="stat-card">
+          <div class="stat-top">
+            <div><div class="stat-label">Chiffre d’affaires</div><div class="stat-value">${money(
+              s.revenue
+            )}</div></div>
+            <span class="stat-icon"><svg class="icon"><use href="#a-chart"></use></svg></span>
+          </div>
+          <div class="stat-foot"><strong>${s.active.length}</strong> commande${
+            s.active.length > 1 ? 's' : ''
+          } validée${s.active.length > 1 ? 's' : ''} · ${esc(bounds().label)}</div>
+        </article>
+        <article class="stat-card">
+          <div class="stat-top">
+            <div><div class="stat-label">Commandes</div><div class="stat-value">${s.list.length}</div></div>
+            <span class="stat-icon"><svg class="icon"><use href="#a-receipt"></use></svg></span>
+          </div>
+          <div class="stat-foot"><strong>${s.newOrders}</strong> nouvelle${
+            s.newOrders > 1 ? 's' : ''
+          } à traiter</div>
+        </article>
+        <article class="stat-card">
+          <div class="stat-top">
+            <div><div class="stat-label">Panier moyen</div><div class="stat-value">${money(
+              s.average
+            )}</div></div>
+            <span class="stat-icon"><svg class="icon"><use href="#a-tag"></use></svg></span>
+          </div>
+          <div class="stat-foot"><strong>${s.delivered.length}</strong> livrée${
+            s.delivered.length > 1 ? 's' : ''
+          } · ${money(s.deliveredRevenue)} encaissés</div>
+        </article>
+        <article class="stat-card">
+          <div class="stat-top">
+            <div><div class="stat-label">Stock total</div><div class="stat-value">${
+              stock.synced ? stock.total : '—'
+            }</div></div>
+            <span class="stat-icon"><svg class="icon"><use href="#a-stock"></use></svg></span>
+          </div>
+          <div class="stat-foot">${
+            stock.synced
+              ? `<strong>${stock.low}</strong> variante${
+                  stock.low > 1 ? 's' : ''
+                } en alerte (≤ ${threshold})`
+              : 'Stock indisponible'
+          }</div>
+        </article>
+      </div>
+
+      <div class="dash-grid">
+        <div class="dash-stack">
+          <section class="panel">
+            <div class="panel-head">
+              <div><h3>7 derniers jours</h3><div class="panel-sub">Chiffre d’affaires quotidien</div></div>
+              <button class="panel-link" data-action="section" data-section="orders">Tout voir</button>
+            </div>
+            <div class="panel-body">${chartHtml()}</div>
+          </section>
+
+          <section class="panel">
+            <div class="panel-head">
+              <div><h3>Dernières commandes</h3><div class="panel-sub">${esc(
+                bounds().label
+              )}</div></div>
+              <button class="panel-link" data-action="section" data-section="orders">Tout voir</button>
+            </div>
+            <div class="panel-body flush">
+              ${recent.length ? recentOrdersTable(recent) : emptyInline('Aucune commande sur cette période.')}
+            </div>
+          </section>
+        </div>
+
+        <div class="dash-stack">
+          <section class="panel">
+            <div class="panel-head">
+              <div><h3>Alertes stock</h3><div class="panel-sub">Seuil : ${threshold} pièces</div></div>
+              <button class="panel-link" data-action="section" data-section="stock">Gérer</button>
+            </div>
+            <div class="panel-body">
+              ${
+                !stock.synced
+                  ? emptyInline('Stock Google Sheets indisponible.')
+                  : lowRows.length
+                  ? `<div class="alert-list">${lowRows
+                      .map((row) => {
+                        const variant = variantByName[norm(row.name)] || {};
+                        return `<div class="alert-row">
+                          <img src="${esc(
+                            variant.img ||
+                              'https://ik.imagekit.io/evastouch/IMG_7212.PNG'
+                          )}" alt="">
+                          <div class="alert-info"><strong>${esc(
+                            row.name
+                          )}</strong><small>${stockBadge(
+                          row.stock,
+                          threshold
+                        )}</small></div>
+                        </div>`;
+                      })
+                      .join('')}</div>`
+                  : emptyInline('Aucune alerte : le stock est confortable.')
+              }
+            </div>
+          </section>
+
+          <section class="panel">
+            <div class="panel-head"><div><h3>Statuts</h3><div class="panel-sub">Répartition sur la période</div></div></div>
+            <div class="panel-body">
+              ${
+                s.list.length
+                  ? `<div class="category-bars">${STATUSES.map((status) => {
+                      const count = counts[status] || 0;
+                      const percent = s.list.length
+                        ? Math.round((count / s.list.length) * 100)
+                        : 0;
+                      return `<div><div class="category-bar-top"><span>${esc(
+                        status
+                      )}</span><span>${count} · ${percent}%</span></div><div class="category-bar-track"><div class="category-bar-fill" style="width:${percent}%"></div></div></div>`;
+                    }).join('')}</div>`
+                  : emptyInline('Aucune donnée sur cette période.')
+              }
+            </div>
+          </section>
+
+          <section class="panel">
+            <div class="panel-head"><div><h3>Actions rapides</h3></div></div>
+            <div class="panel-body">
+              <div class="quick-actions">
+                <button class="quick-action" data-action="section" data-section="orders"><svg class="icon"><use href="#a-receipt"></use></svg><strong>Commandes</strong><small>Filtrer et traiter</small></button>
+                <button class="quick-action" data-action="section" data-section="stock"><svg class="icon"><use href="#a-stock"></use></svg><strong>Stock</strong><small>Mettre à jour</small></button>
+                <button class="quick-action" data-action="new-promo"><svg class="icon"><use href="#a-tag"></use></svg><strong>Code promo</strong><small>Créer une remise</small></button>
+                <button class="quick-action" data-action="section" data-section="settings"><svg class="icon"><use href="#a-settings"></use></svg><strong>Réglages</strong><small>Boutique & sécurité</small></button>
+              </div>
+            </div>
+          </section>
+        </div>
+      </div>`;
+
+    const select = $('#periodSelect');
+    if (select) {
+      select.addEventListener('change', () => {
+        const value = select.value;
+        if (value === 'custom') {
+          openPeriodModal();
+        } else {
+          admin.period = value;
+          renderDashboard();
+        }
+      });
+    }
+  }
+
+  function chartHtml() {
+    const days = [];
+    const now = new Date();
+    for (let index = 6; index >= 0; index -= 1) {
+      const date = new Date(now);
+      date.setDate(now.getDate() - index);
+      date.setHours(0, 0, 0, 0);
+      days.push({
+        label: date.toLocaleDateString('fr-FR', { weekday: 'short' }),
+        key: localDayKey(date),
+        value: 0,
+        count: 0,
+      });
+    }
+    orders().forEach((order) => {
+      if (!order.date || order.status === 'annulée') return;
+      const orderDate = new Date(order.date);
+      if (Number.isNaN(orderDate.getTime())) return;
+      const key = localDayKey(orderDate);
+      const day = days.find((entry) => entry.key === key);
+      if (day) {
+        day.value += Number(order.total) || 0;
+        day.count += 1;
+      }
+    });
+    const max = Math.max(...days.map((day) => day.value), 1);
+    return `<div class="chart-bars">${days
+      .map(
+        (day) => `<div class="chart-col">
+          <strong>${day.value ? Math.round(day.value).toLocaleString('fr-FR') : ''}</strong>
+          <div class="chart-bar-wrap"><div class="chart-bar" style="height:${
+            day.value ? Math.max(6, Math.round((day.value / max) * 100)) : 3
+          }%"></div></div>
+          <small>${esc(day.label)}</small>
+        </div>`
+      )
+      .join('')}</div>`;
+  }
+
+  function recentOrdersTable(list) {
+    return `<div class="table-wrap"><table class="data-table">
+      <thead><tr><th>Commande</th><th>Client</th><th>Total</th><th>Statut</th></tr></thead>
+      <tbody>${list
+        .map(
+          (order) => `<tr>
+            <td><button class="panel-link" data-action="open-order" data-row="${
+              order.row
+            }">${esc(order.id)}</button><div class="table-muted">${esc(
+            dateTime(order.date)
+          )}</div></td>
+            <td><div class="order-customer"><strong>${esc(
+              order.name
+            )}</strong><small>${esc(order.phone)}</small></div></td>
+            <td class="num">${money(order.total, order.currency)}</td>
+            <td>${statusBadge(order.status)}</td>
+          </tr>`
+        )
+        .join('')}</tbody>
+    </table></div>`;
+  }
+
+  function emptyInline(message) {
+    return `<div class="admin-empty" style="padding:32px 16px"><p>${esc(
+      message
+    )}</p></div>`;
+  }
+
+  function openPeriodModal() {
+    openModal(`
+      <div class="modal-head"><h2>Période personnalisée</h2><p>Choisissez les dates de début et de fin.</p></div>
+      <form id="periodForm" class="modal-body">
+        <div class="form-grid">
+          <div class="field"><label for="customFrom">Du</label><input type="date" id="customFrom" value="${esc(
+            admin.customFrom
+          )}" required></div>
+          <div class="field"><label for="customTo">Au</label><input type="date" id="customTo" value="${esc(
+            admin.customTo
+          )}" required></div>
+        </div>
+        <div class="modal-footer"><button type="button" class="btn btn-outline" data-action="close-modal">Annuler</button><button type="submit" class="btn btn-gold">Appliquer</button></div>
+      </form>`);
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Commandes                                                           */
+  /* ------------------------------------------------------------------ */
+
+  function filteredOrders() {
+    return orders().filter((order) => {
+      if (!inRange(order)) return false;
+      if (admin.orderStatus !== 'all' && order.status !== admin.orderStatus) return false;
+      return true;
+    });
+  }
+
+  function orderMatchesSearch(order) {
+    const query = admin.orderSearch.trim().toLowerCase();
+    if (!query) return true;
+    return [
+      order.id,
+      order.name,
+      order.phone,
+      order.address,
+      order.products,
+      order.tracking,
+      order.status,
+    ]
+      .join(' ')
+      .toLowerCase()
+      .includes(query);
+  }
+
+  function renderOrders() {
+    const list = filteredOrders();
+    const counts = orderStatusCounts();
+    const threshold = Number(settings().lowStockThreshold) || 5;
+
+    $('#adminContent').innerHTML = `
+      ${sheetsBanner()}
+      <div class="page-greeting">
+        <div><h2>Commandes</h2><p>${list.length} commande${
+          list.length > 1 ? 's' : ''
+        } · ${esc(bounds().label)}</p></div>
+        <div class="period-picker">
+          <select class="admin-select" id="ordersPeriod" aria-label="Période">
+            ${Object.keys(PERIODS)
+              .map(
+                (key) =>
+                  `<option value="${key}" ${
+                    admin.period === key ? 'selected' : ''
+                  }>${esc(PERIODS[key])}</option>`
+              )
+              .join('')}
+          </select>
+        </div>
+      </div>
+
+      <div class="admin-toolbar">
+        <div class="admin-toolbar-left">
+          <div class="search-field"><svg class="icon sm"><use href="#a-search"></use></svg><input type="search" id="orderSearchInput" placeholder="Nom, téléphone, n° de commande…" value="${esc(
+            admin.orderSearch
+          )}" aria-label="Rechercher une commande"></div>
+          <div class="filter-tabs">
+            <button class="filter-tab ${
+              admin.orderStatus === 'all' ? 'active' : ''
+            }" data-action="order-status" data-status="all">Toutes (${periodOrders().length})</button>
+            ${STATUSES.map(
+              (status) =>
+                `<button class="filter-tab ${
+                  admin.orderStatus === status ? 'active' : ''
+                }" data-action="order-status" data-status="${status}">${esc(
+                  status
+                )} (${counts[status] || 0})</button>`
+            ).join('')}
+          </div>
+        </div>
+        <div class="admin-toolbar-right">
+          <span class="badge-total">${list.length} résultat${
+            list.length > 1 ? 's' : ''
+          }</span>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-body flush">
+          ${
+            list.length
+              ? `<div class="table-wrap"><table class="data-table" id="ordersTable">
+                  <thead><tr><th>Commande</th><th>Date</th><th>Client</th><th>Livraison</th><th>Articles</th><th class="num">Total</th><th>Statut</th><th>Suivi</th><th></th></tr></thead>
+                  <tbody>${list.map((order) => orderRowHtml(order)).join('')}</tbody>
+                </table></div>
+                <div id="ordersTableEmpty" hidden>${emptyInline(
+                  'Aucun résultat pour cette recherche.'
+                )}</div>`
+              : emptyOrders()
+          }
+        </div>
+      </div>`;
+
+    const period = $('#ordersPeriod');
+    if (period) {
+      period.addEventListener('change', () => {
+        if (period.value === 'custom') openPeriodModal();
+        else {
+          admin.period = period.value;
+          renderOrders();
+        }
+      });
+    }
+
+    const search = $('#orderSearchInput');
+    if (search) {
+      search.addEventListener('input', () => {
+        admin.orderSearch = search.value;
+        filterOrderRows();
+      });
+    }
+    filterOrderRows();
+  }
+
+  function emptyOrders() {
+    return `<div class="admin-empty">
+      <div class="empty-illu"><svg class="icon"><use href="#a-receipt"></use></svg></div>
+      <h3>Aucune commande</h3>
+      <p>${esc(
+        admin.orderSearch
+          ? 'Aucun résultat pour cette recherche.'
+          : 'Les nouvelles commandes du site apparaîtront ici.'
+      )}</p>
+    </div>`;
+  }
+
+  function orderRowHtml(order) {
+    const location = locationParts(order.address);
+    const itemsLabel = (order.items || [])
+      .map((item) => `${item.quantity}× ${item.variant}`)
+      .join(', ');
+    return `<tr data-order-item data-row="${
+      order.row
+    }" data-search="${esc(
+      [
+        order.id,
+        order.name,
+        order.phone,
+        order.address,
+        order.products,
+        order.tracking,
+        order.status,
+      ].join(' ')
+    )}" data-status="${esc(order.status)}">
+      <td><button class="panel-link" data-action="open-order" data-row="${
+        order.row
+      }">${esc(order.id)}</button></td>
+      <td class="table-nowrap"><div>${esc(shortDate(order.date))}</div><div class="table-muted">${esc(
+      dateTime(order.date)
+    )}</div></td>
+      <td><div class="order-customer"><strong>${esc(
+        order.name
+      )}</strong><small>${esc(order.phone || 'Téléphone manquant')}</small></div></td>
+      <td><div>${esc(location.wilaya || '—')}</div><div class="table-muted">${esc(
+      location.commune || ''
+    )}</div></td>
+      <td><div class="table-muted" style="max-width:220px;white-space:normal">${esc(
+        itemsLabel || order.products || '—'
+      )}</div></td>
+      <td class="num">${money(order.total, order.currency)}</td>
+      <td>${statusBadge(order.status)}</td>
+      <td>${
+        order.tracking
+          ? `<button class="panel-link" data-action="copy" data-copy="${esc(
+              order.tracking
+            )}" title="Copier le numéro de suivi">${esc(order.tracking)}</button>`
+          : '<span class="table-muted">—</span>'
+      }</td>
+      <td><div class="row-actions">
+        <button class="row-btn" data-action="open-order" data-row="${
+          order.row
+        }" title="Voir la commande"><svg class="icon"><use href="#a-eye"></use></svg></button>
+        ${
+          order.tracking
+            ? ''
+            : `<button class="row-btn" data-action="send-yalidine" data-row="${order.row}" title="Envoyer vers Yalidine"><svg class="icon"><use href="#a-truck"></use></svg></button>`
+        }
+        <button class="row-btn danger" data-action="delete-order" data-row="${
+          order.row
+        }" title="Supprimer"><svg class="icon"><use href="#a-trash"></use></svg></button>
+      </div></td>
+    </tr>`;
+  }
+
+  function filterOrderRows() {
+    let visible = 0;
+    $$('[data-order-item]').forEach((row) => {
+      const order = findOrder(row.dataset.row || row.dataset.search);
+      const matches = order
+        ? orderMatchesSearch(order)
+        : String(row.dataset.search || '')
+            .toLowerCase()
+            .includes(admin.orderSearch.trim().toLowerCase());
+      row.hidden = !matches;
+      if (matches) visible += 1;
+    });
+    const empty = $('#ordersTableEmpty');
+    if (empty) empty.hidden = visible > 0;
+  }
+
+  function openOrderDetail(row) {
+    const order = findOrder(row);
+    if (!order) {
+      toast('Commande introuvable, actualisez la page.', 'error');
+      return;
+    }
+    const location = locationParts(order.address);
+    const items = order.items && order.items.length
+      ? order.items
+      : [{ variant: order.products || 'Articles', quantity: 1 }];
+    const threshold = Number(settings().lowStockThreshold) || 5;
+
+    openModal(`
+      <div class="modal-head">
+        <h2>${esc(order.id)}</h2>
+        <p>${esc(dateTime(order.date))} · ${statusBadge(order.status)}</p>
+      </div>
+      <div class="modal-body">
+        <div class="order-detail-grid">
+          <div>
+            <div class="detail-section">
+              <h4>Articles</h4>
+              ${items
+                .map((item) => {
+                  const variant = (product().variants || []).find(
+                    (entry) => entry.name === item.variant
+                  );
+                  return `<div class="order-item">
+                    <img src="${esc(
+                      (variant && variant.img) ||
+                        'https://ik.imagekit.io/evastouch/IMG_7212.PNG'
+                    )}" alt="">
+                    <div class="order-item-info"><strong>${esc(
+                      variant ? product().name : item.variant
+                    )}</strong><small>${esc(item.variant)} · quantité ${
+                      item.quantity
+                    }</small></div>
+                    <div class="order-item-price">${money(
+                      (Number(product().price) || 0) * item.quantity,
+                      order.currency
+                    )}</div>
+                  </div>`;
+                })
+                .join('')}
+              <div class="order-totals">
+                <div class="order-total-row"><span>Sous-total</span><span>${money(
+                  order.total,
+                  order.currency
+                )}</span></div>
+                <div class="order-total-row grand"><span>Total encaissé</span><span>${money(
+                  order.total,
+                  order.currency
+                )}</span></div>
+              </div>
+            </div>
+
+            <div class="detail-section">
+              <h4>Statut</h4>
+              <div class="admin-toolbar" style="margin-bottom:0">
+                <select class="admin-select" id="orderStatusSelect">
+                  ${STATUSES.map(
+                    (status) =>
+                      `<option value="${status}" ${
+                        order.status === status ? 'selected' : ''
+                      }>${esc(status)}</option>`
+                  ).join('')}
+                </select>
+                <button class="btn btn-gold btn-sm" data-action="save-order-status" data-row="${
+                  order.row
+                }">Mettre à jour</button>
+              </div>
+              <p class="hint" style="margin-top:8px">Une annulation remet automatiquement les articles en stock. Réactiver une commande annulée redécrémente le stock.</p>
+            </div>
+
+            <div class="detail-section">
+              <h4>Note interne</h4>
+              <div class="order-note-field">
+                <textarea id="orderNote" placeholder="Ex. cliente rappelée, livraison reportée…">${esc(
+                  order.note || ''
+                )}</textarea>
+                <div style="margin-top:8px"><button class="btn btn-outline btn-sm" data-action="save-order-note" data-row="${
+                  order.row
+                }">Enregistrer la note</button></div>
+              </div>
+            </div>
+          </div>
+
+          <div>
+            <div class="customer-box">
+              <div class="detail-label">Cliente</div>
+              <strong>${esc(order.name)}</strong>
+              <span>${esc(order.phone || 'Téléphone manquant')}</span>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">
+                ${
+                  order.phone
+                    ? `<a class="btn btn-outline btn-sm" href="tel:${esc(
+                        order.phone
+                      )}"><svg class="icon sm"><use href="#a-phone"></use></svg> Appeler</a>
+                       <button class="btn btn-outline btn-sm" data-action="copy" data-copy="${esc(
+                         order.phone
+                       )}"><svg class="icon sm"><use href="#a-copy"></use></svg> Copier</button>`
+                    : ''
+                }
+              </div>
+            </div>
+
+            <div class="detail-section" style="margin-top:18px">
+              <h4>Livraison</h4>
+              <div class="detail-kv"><span>Wilaya</span><span>${esc(
+                location.wilaya || '—'
+              )}</span></div>
+              <div class="detail-kv"><span>Commune</span><span>${esc(
+                location.commune || '—'
+              )}</span></div>
+              <div class="detail-kv"><span>Type</span><span>${
+                /bureau/i.test(location.detail) ? 'Bureau Yalidine' : 'À domicile'
+              }</span></div>
+              <div style="margin-top:8px;font-size:12.5px;line-height:1.55;color:var(--muted)">${esc(
+                location.detail || order.address || 'Adresse non renseignée'
+              )}</div>
+            </div>
+
+            <div class="detail-section">
+              <h4>Transporteur</h4>
+              ${
+                order.tracking
+                  ? `<div class="tracking-box"><svg class="icon sm"><use href="#a-truck"></use></svg><code>${esc(
+                      order.tracking
+                    )}</code><button class="row-btn" data-action="copy" data-copy="${esc(
+                      order.tracking
+                    )}" title="Copier"><svg class="icon"><use href="#a-copy"></use></svg></button><a class="btn btn-outline btn-sm" href="https://yalidine.app/app/tracking.php?tracking=${encodeURIComponent(
+                      order.tracking
+                    )}" target="_blank" rel="noopener">Suivre <svg class="icon sm"><use href="#a-external"></use></svg></a></div>`
+                  : `<p class="hint" style="margin-bottom:10px">Aucun colis Yalidine n’est encore associé à cette commande.</p>
+                     <button class="btn btn-dark btn-sm" data-action="send-yalidine" data-row="${
+                       order.row
+                     }"><svg class="icon sm"><use href="#a-truck"></use></svg> Envoyer vers Yalidine</button>`
+              }
+            </div>
+
+            <div class="detail-section">
+              <h4>Zone sensible</h4>
+              <button class="btn btn-danger btn-sm" data-action="delete-order" data-row="${
+                order.row
+              }"><svg class="icon sm"><use href="#a-trash"></use></svg> Supprimer la commande</button>
+              <p class="hint" style="margin-top:8px">La suppression retire la ligne de Google Sheets et remet les articles en stock.</p>
+            </div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button class="btn btn-outline" data-action="close-modal">Fermer</button>
+          <button class="btn btn-gold" data-action="save-order-status" data-row="${
+            order.row
+          }">Enregistrer le statut</button>
+        </div>
+      </div>`);
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Messages                                                            */
+  /* ------------------------------------------------------------------ */
+
+  function renderMessages() {
+    const list = messages().filter((message) => {
+      if (admin.messageFilter === 'unread') return !message.read;
+      if (admin.messageFilter === 'read') return message.read;
+      return true;
+    });
+    const unread = messages().filter((message) => !message.read).length;
+
+    $('#adminContent').innerHTML = `
+      <div class="page-greeting">
+        <div><h2>Boîte de réception</h2><p>${unread} message${
+          unread > 1 ? 's' : ''
+        } non lu${unread > 1 ? 's' : ''}</p></div>
+        <button class="btn btn-outline btn-sm" data-action="mark-all-read" ${
+          unread ? '' : 'disabled'
+        }><svg class="icon sm"><use href="#a-check"></use></svg> Tout marquer comme lu</button>
+      </div>
+
+      <div class="admin-toolbar">
+        <div class="admin-toolbar-left">
+          <div class="filter-tabs">
+            <button class="filter-tab ${
+              admin.messageFilter === 'all' ? 'active' : ''
+            }" data-action="message-filter" data-filter="all">Tous (${messages().length})</button>
+            <button class="filter-tab ${
+              admin.messageFilter === 'unread' ? 'active' : ''
+            }" data-action="message-filter" data-filter="unread">Non lus (${unread})</button>
+            <button class="filter-tab ${
+              admin.messageFilter === 'read' ? 'active' : ''
+            }" data-action="message-filter" data-filter="read">Lus (${
+              messages().length - unread
+            })</button>
+          </div>
+        </div>
+      </div>
+
+      ${
+        list.length
+          ? `<div class="message-list">${list.map(messageCard).join('')}</div>`
+          : `<div class="panel"><div class="panel-body">
+              <div class="admin-empty inbox-note">
+                <div class="empty-illu"><svg class="icon"><use href="#a-mail"></use></svg></div>
+                <h3>Aucun message</h3>
+                <p>La boîte de réception est prête. Elle affichera ici les messages envoyés depuis la boutique lorsque le formulaire de contact sera activé.</p>
+              </div>
+            </div></div>`
+      }`;
+  }
+
+  function messageCard(message) {
+    return `<article class="message-card ${message.read ? '' : 'unread'}">
+      <div class="message-head">
+        <div class="message-avatar">${esc(initials(message.name))}</div>
+        <div class="message-who"><strong>${esc(message.name)}</strong><small>${esc(
+      dateTime(message.createdAt)
+    )}</small></div>
+        <span class="message-state ${message.read ? '' : 'new'}">${
+      message.read ? 'lu' : 'nouveau'
+    }</span>
+      </div>
+      <div class="message-contact">
+        ${message.phone ? `<a href="tel:${esc(message.phone)}"><svg class="icon"><use href="#a-phone"></use></svg>${esc(message.phone)}</a>` : ''}
+        ${message.email ? `<a href="mailto:${esc(message.email)}"><svg class="icon"><use href="#a-mail"></use></svg>${esc(message.email)}</a>` : ''}
+      </div>
+      <p class="message-body">${esc(message.message)}</p>
+      <div class="message-actions">
+        <button class="btn btn-outline btn-sm" data-action="toggle-message" data-id="${esc(
+          message.id
+        )}" data-read="${message.read ? '0' : '1'}">${
+      message.read ? 'Marquer non lu' : 'Marquer lu'
+    }</button>
+        <button class="btn btn-danger btn-sm" data-action="delete-message" data-id="${esc(
+          message.id
+        )}">Supprimer</button>
+      </div>
+    </article>`;
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Produit                                                             */
+  /* ------------------------------------------------------------------ */
+
+  function renderProduct() {
+    const item = product();
+    const variants = item.variants || [];
+    const threshold = Number(settings().lowStockThreshold) || 5;
+    const firstImage =
+      (variants[0] && variants[0].img) ||
+      'https://ik.imagekit.io/evastouch/IMG_7212.PNG';
+
+    $('#adminContent').innerHTML = `
+      ${sheetsBanner()}
+      <div class="page-greeting">
+        <div><h2>Produit</h2><p>La fiche affichée sur la boutique Eva’s Touch.</p></div>
+        <button class="btn btn-gold" data-action="edit-product"><svg class="icon sm"><use href="#a-edit"></use></svg> Modifier</button>
+      </div>
+
+      <section class="panel">
+        <div class="panel-body">
+          <div class="product-hero">
+            <div class="product-hero-media"><img src="${esc(
+              firstImage
+            )}" alt="${esc(item.name || 'Produit')}"></div>
+            <div class="product-hero-info">
+              <h3>${esc(item.name || 'Produit')}</h3>
+              <div class="product-price">${money(item.price)}</div>
+              <p>${esc(item.description || 'Aucune description.')}</p>
+              <div class="product-meta">
+                <span>${variants.length} variante${variants.length > 1 ? 's' : ''}</span>
+                <span>${variants.filter((variant) => Number(variant.stock) > 0).length} disponible${
+                  variants.filter((variant) => Number(variant.stock) > 0).length > 1 ? 's' : ''
+                }</span>
+                <span>Seuil ${threshold}</span>
+              </div>
+              <div style="margin-top:16px;display:flex;gap:10px;flex-wrap:wrap">
+                <button class="btn btn-outline btn-sm" data-action="section" data-section="stock">Gérer le stock</button>
+                <a class="btn btn-outline btn-sm" href="./" target="_blank" rel="noopener">Voir la boutique <svg class="icon sm"><use href="#a-external"></use></svg></a>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel" style="margin-top:20px">
+        <div class="panel-head"><div><h3>Variantes</h3><div class="panel-sub">Couleurs, photos et quantités</div></div><button class="panel-link" data-action="edit-product">Modifier</button></div>
+        <div class="panel-body">
+          ${
+            variants.length
+              ? `<div class="variant-admin-grid">${variants
+                  .map(
+                    (variant) => `<div class="variant-admin-card">
+                      <img src="${esc(
+                        variant.img ||
+                          'https://ik.imagekit.io/evastouch/IMG_7212.PNG'
+                      )}" alt="">
+                      <div class="variant-admin-info">
+                        <strong>${esc(variant.name)}</strong>
+                        <small><span class="dot" style="display:inline-block;width:9px;height:9px;border-radius:50%;background:${esc(
+                          variant.colorCode || '#7a2e44'
+                        )};vertical-align:middle;margin-right:5px"></span>${stockBadge(
+                      variant.stock,
+                      threshold
+                    )}</small>
+                      </div>
+                    </div>`
+                  )
+                  .join('')}</div>`
+              : emptyInline('Aucune variante. Ajoutez-en une depuis « Modifier ».')
+          }
+        </div>
+      </section>`;
+  }
+
+  let productDraft = [];
+
+  function openProductEditor() {
+    const item = product();
+    productDraft = (item.variants || []).map((variant) => ({
+      id: variant.id,
+      name: variant.name || '',
+      colorCode: variant.colorCode || '#7a2e44',
+      img: variant.img || '',
+      stock: variant.stock === null || variant.stock === undefined ? '' : variant.stock,
+    }));
+    openModal(
+      `<div class="modal-head"><h2>Modifier le produit</h2><p>Les changements sont enregistrés dans le dashboard et synchronisés avec le stock Google Sheets.</p></div>
+      <form id="productForm" class="modal-body" novalidate>
+        <div class="form-grid">
+          <div class="field full"><label for="productName">Nom du produit</label><input id="productName" value="${esc(
+            item.name || ''
+          )}" required maxlength="120"></div>
+          <div class="field"><label for="productPrice">Prix (DZD)</label><input id="productPrice" type="number" min="0" step="1" value="${esc(
+            item.price || 0
+          )}" required></div>
+          <div class="field"><label for="productThreshold">Alerte stock (seuil)</label><input id="productThreshold" type="number" min="0" step="1" value="${esc(
+            Number(settings().lowStockThreshold) || 5
+          )}"></div>
+          <div class="field full"><label for="productDescription">Description</label><textarea id="productDescription" rows="3">${esc(
+            item.description || ''
+          )}</textarea></div>
+        </div>
+
+        <div class="form-section">
+          <div class="form-section-head"><div><h3>Variantes</h3><p>Nom, couleur, photo et quantité en stock.</p></div><button type="button" class="btn btn-outline btn-sm" data-action="add-variant"><svg class="icon sm"><use href="#a-plus"></use></svg> Ajouter</button></div>
+          <div id="variantEditor"></div>
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn btn-outline" data-action="close-modal">Annuler</button>
+          <button type="submit" class="btn btn-gold">Enregistrer</button>
+        </div>
+      </form>`,
+      true
+    );
+    renderVariantEditor();
+  }
+
+  function renderVariantEditor() {
+    const holder = $('#variantEditor');
+    if (!holder) return;
+    holder.innerHTML = `<div class="variant-editor-list">${productDraft
+      .map(
+        (variant, index) => `<div class="variant-editor-row" data-variant-index="${index}">
+          <img class="variant-editor-thumb" src="${esc(
+            variant.img || 'https://ik.imagekit.io/evastouch/IMG_7212.PNG'
+          )}" alt="">
+          <div class="variant-editor-fields">
+            <input data-variant-field="name" value="${esc(
+              variant.name
+            )}" placeholder="Nom de la variante" aria-label="Nom de la variante">
+            <input data-variant-field="img" value="${esc(
+              variant.img
+            )}" placeholder="URL de la photo (ImageKit)" aria-label="URL de la photo">
+          </div>
+          <input type="color" data-variant-field="colorCode" value="${esc(
+            variant.colorCode || '#7a2e44'
+          )}" title="Couleur" aria-label="Couleur">
+          <input type="number" min="0" step="1" data-variant-field="stock" value="${esc(
+            variant.stock
+          )}" placeholder="Stock" title="Stock" aria-label="Stock">
+          <button type="button" class="variant-admin-remove" data-action="remove-variant" data-index="${index}" title="Supprimer la variante"><svg class="icon sm"><use href="#a-trash"></use></svg></button>
+        </div>`
+      )
+      .join('')}</div>`;
+  }
+
+  function readVariantDrafts() {
+    return $$('[data-variant-index]').map((row, index) => {
+      const field = (name) => {
+        const input = row.querySelector(`[data-variant-field="${name}"]`);
+        return input ? input.value : '';
+      };
+      return {
+        id: (productDraft[index] && productDraft[index].id) || '',
+        name: field('name'),
+        img: field('img'),
+        colorCode: field('colorCode'),
+        stock: field('stock'),
+      };
+    });
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Stock                                                               */
+  /* ------------------------------------------------------------------ */
+
+  function renderStock() {
+    const stock = stockState();
+    const threshold = Number(settings().lowStockThreshold) || stock.threshold || 5;
+    const variants = product().variants || [];
+    const byName = {};
+    variants.forEach((variant) => (byName[norm(variant.name)] = variant));
+    const rows = stock.rows || [];
+
+    $('#adminContent').innerHTML = `
+      ${sheetsBanner()}
+      <div class="page-greeting">
+        <div><h2>Stock &amp; variantes</h2><p>${stock.total} pièces · ${stock.low} alerte${
+          stock.low > 1 ? 's' : ''
+        } (seuil ${threshold})</p></div>
+        <div style="display:flex;gap:10px;flex-wrap:wrap">
+          <button class="btn btn-outline btn-sm" data-action="refresh"><svg class="icon sm"><use href="#a-refresh"></use></svg> Synchroniser</button>
+          <button class="btn btn-gold btn-sm" data-action="save-stock"><svg class="icon sm"><use href="#a-check"></use></svg> Enregistrer</button>
+        </div>
+      </div>
+
+      <div class="info-banner">
+        <svg class="icon"><use href="#a-layers"></use></svg>
+        <div><strong>Source : Google Sheets.</strong> Les quantités modifiées ici sont écrites dans la feuille <em>Stock</em> et immédiatement visibles sur la boutique. Le nom et l’image se gèrent depuis « Produit ».</div>
+      </div>
+
+      <section class="panel">
+        <div class="panel-head"><div><h3>Quantités par variante</h3><div class="panel-sub">${rows.length} ligne${
+          rows.length > 1 ? 's' : ''
+        } dans la feuille</div></div></div>
+        <div class="panel-body">
+          ${
+            !stock.synced
+              ? `<div class="info-banner error"><svg class="icon"><use href="#a-alert"></use></svg><div>${esc(
+                  stock.error || 'Google Sheets indisponible.'
+                )}</div></div>`
+              : rows.length
+              ? `<form id="stockForm"><div class="stock-edit-list">${rows
+                  .map((row) => {
+                    const variant = byName[norm(row.name)] || {};
+                    return `<div class="stock-edit-row" data-stock-name="${esc(
+                      row.name
+                    )}">
+                      <img src="${esc(
+                        variant.img ||
+                          'https://ik.imagekit.io/evastouch/IMG_7212.PNG'
+                      )}" alt="" style="width:38px;height:48px;object-fit:cover;border-radius:8px;border:1px solid var(--line)">
+                      <div class="stock-edit-name">${esc(row.name)}<small>${
+                      variant.name ? 'Variante du produit' : 'Ligne non associée au produit'
+                    }</small></div>
+                      ${stockBadge(row.stock, threshold)}
+                      <input type="number" min="0" step="1" value="${row.stock}" data-stock-input aria-label="Stock ${esc(
+                      row.name
+                    )}">
+                    </div>`;
+                  })
+                  .join('')}</div>
+                <div style="margin-top:16px"><button type="submit" class="btn btn-gold"><svg class="icon sm"><use href="#a-check"></use></svg> Enregistrer le stock</button></div>
+              </form>`
+              : emptyInline('Aucune ligne de stock dans la feuille Google Sheets.')
+          }
+        </div>
+      </section>
+
+      ${
+        stock.orphanRows && stock.orphanRows.length
+          ? `<section class="panel" style="margin-top:20px">
+              <div class="panel-head"><div><h3>Lignes non associées</h3><div class="panel-sub">Présentes dans Google Sheets mais absentes des variantes du produit.</div></div></div>
+              <div class="panel-body">
+                <div class="stock-edit-list">${stock.orphanRows
+                  .map(
+                    (row) => `<div class="stock-edit-row">
+                      <div class="stock-edit-name">${esc(row.name)}<small>Ligne ${row.row}</small></div>
+                      <span class="stock-badge">${row.stock}</span>
+                      <button class="btn btn-danger btn-sm" data-action="delete-orphan-stock" data-row="${
+                        row.row
+                      }" data-name="${esc(row.name)}">Supprimer</button>
+                    </div>`
+                  )
+                  .join('')}</div>
+              </div>
+            </section>`
+          : ''
+      }`;
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Promos                                                              */
+  /* ------------------------------------------------------------------ */
+
+  function renderPromos() {
+    const list = promos();
+    $('#adminContent').innerHTML = `
+      <div class="page-greeting">
+        <div><h2>Codes promo</h2><p>${list.length} code${
+          list.length > 1 ? 's' : ''
+        } · ${list.filter((promo) => promo.active).length} actif${
+          list.filter((promo) => promo.active).length > 1 ? 's' : ''
+        }</p></div>
+        <button class="btn btn-gold" data-action="new-promo"><svg class="icon sm"><use href="#a-plus"></use></svg> Nouveau code</button>
+      </div>
+
+      <div class="info-banner">
+        <svg class="icon"><use href="#a-tag"></use></svg>
+        <div><strong>Prêts pour le checkout.</strong> Les codes sont stockés et gérés ici. L’application automatique au panier sera activée lors de la prochaine mise à jour du site.</div>
+      </div>
+
+      ${
+        list.length
+          ? `<section class="panel"><div class="panel-body">
+              <div class="promo-list">${list
+                .map(
+                  (promo) => `<div class="promo-row ${
+                    promo.active ? '' : 'disabled'
+                  }">
+                    <div class="promo-info"><strong>${esc(
+                      promo.code
+                    )}</strong><small>-${promo.percent}% · créé le ${shortDate(
+                    promo.createdAt
+                  )}</small></div>
+                    <button class="promo-toggle ${
+                      promo.active ? 'active' : ''
+                    }" data-action="toggle-promo" data-id="${esc(
+                    promo.id
+                  )}" data-active="${promo.active ? '0' : '1'}" title="${
+                    promo.active ? 'Désactiver' : 'Activer'
+                  }"><svg class="icon sm"><use href="#${
+                    promo.active ? 'a-check' : 'a-close'
+                  }"></use></svg></button>
+                    <button class="row-btn" data-action="copy" data-copy="${esc(
+                      promo.code
+                    )}" title="Copier"><svg class="icon"><use href="#a-copy"></use></svg></button>
+                    <button class="row-btn" data-action="edit-promo" data-id="${esc(
+                      promo.id
+                    )}" title="Modifier"><svg class="icon"><use href="#a-edit"></use></svg></button>
+                    <button class="row-btn danger" data-action="delete-promo" data-id="${esc(
+                      promo.id
+                    )}" title="Supprimer"><svg class="icon"><use href="#a-trash"></use></svg></button>
+                  </div>`
+                )
+                .join('')}</div>
+            </div></section>`
+          : `<div class="panel"><div class="panel-body"><div class="admin-empty">
+              <div class="empty-illu"><svg class="icon"><use href="#a-tag"></use></svg></div>
+              <h3>Aucun code promo</h3><p>Créez votre premier code de réduction.</p>
+              <button class="btn btn-gold" data-action="new-promo">Créer un code</button>
+            </div></div></div>`
+      }`;
+  }
+
+  function openPromoModal(id) {
+    const promo = id ? promos().find((entry) => entry.id === id) : null;
+    openModal(`
+      <div class="modal-head"><h2>${
+        promo ? 'Modifier le code' : 'Nouveau code promo'
+      }</h2><p>Le code sera utilisable sur le checkout dès son activation.</p></div>
+      <form id="promoForm" class="modal-body" data-id="${esc(promo ? promo.id : '')}">
+        <div class="form-grid">
+          <div class="field"><label for="promoCode">Code</label><input id="promoCode" value="${esc(
+            promo ? promo.code : ''
+          )}" placeholder="EVA10" required maxlength="40" style="text-transform:uppercase"></div>
+          <div class="field"><label for="promoPercent">Remise (%)</label><input id="promoPercent" type="number" min="1" max="100" value="${
+            promo ? promo.percent : 10
+          }" required></div>
+        </div>
+        <label class="check-line"><input type="checkbox" id="promoActive" ${
+          !promo || promo.active ? 'checked' : ''
+        }> Code actif</label>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-outline" data-action="close-modal">Annuler</button>
+          <button type="submit" class="btn btn-gold">${
+            promo ? 'Enregistrer' : 'Créer le code'
+          }</button>
+        </div>
+      </form>`);
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Réglages                                                            */
+  /* ------------------------------------------------------------------ */
+
+  function renderSettings() {
+    const s = settings();
+    const status = (admin.data && admin.data.status) || {};
+    const sheetsStatus = status.sheets || {};
+    const yalidineStatus = status.yalidine || {};
+
+    $('#adminContent').innerHTML = `
+      <div class="page-greeting">
+        <div><h2>Réglages</h2><p>Informations de la boutique, sécurité et sauvegarde.</p></div>
+        <button class="btn btn-outline btn-sm" data-action="download-backup"><svg class="icon sm"><use href="#a-download"></use></svg> Sauvegarde</button>
+      </div>
+
+      <div class="settings-grid">
+        <div>
+          <form id="settingsForm" class="form-card">
+            <h3>Boutique</h3>
+            <p>Ces informations servent au dashboard et aux communications.</p>
+            <div class="form-grid">
+              <div class="field"><label for="settingBrand">Nom de la marque</label><input id="settingBrand" value="${esc(
+                s.brandName || ''
+              )}" maxlength="60"></div>
+              <div class="field"><label for="settingCurrency">Devise</label><input id="settingCurrency" value="${esc(
+                s.currency || 'DZD'
+              )}" maxlength="8"></div>
+              <div class="field"><label for="settingInstagram">Instagram</label><input id="settingInstagram" value="${esc(
+                s.instagram || ''
+              )}" maxlength="80" placeholder="_evastouch_"></div>
+              <div class="field"><label for="settingTiktok">TikTok</label><input id="settingTiktok" value="${esc(
+                s.tiktok || ''
+              )}" maxlength="80" placeholder="_evastouch_"></div>
+              <div class="field"><label for="settingPhone">Téléphone / WhatsApp</label><input id="settingPhone" value="${esc(
+                s.phone || ''
+              )}" maxlength="30" placeholder="+213 …"></div>
+              <div class="field"><label for="settingEmail">Email</label><input id="settingEmail" type="email" value="${esc(
+                s.email || ''
+              )}" maxlength="120"></div>
+              <div class="field"><label for="settingPrefix">Préfixe des commandes</label><input id="settingPrefix" value="${esc(
+                s.orderPrefix || 'ET'
+              )}" maxlength="8" placeholder="ET"></div>
+              <div class="field"><label for="settingStoreWilaya">Wilaya d’expédition</label><input id="settingStoreWilaya" value="${esc(
+                s.storeWilaya || ''
+              )}" maxlength="60" placeholder="Alger"></div>
+              <div class="field"><label for="settingThreshold">Seuil d’alerte stock</label><input id="settingThreshold" type="number" min="0" max="999" value="${esc(
+                Number(s.lowStockThreshold) || 5
+              )}"></div>
+            </div>
+            <button class="btn btn-gold" type="submit">Enregistrer les réglages</button>
+          </form>
+        </div>
+
+        <div class="settings-side">
+          <section class="form-card">
+            <h3>Sécurité</h3>
+            <p>Changez régulièrement le mot de passe du dashboard.</p>
+            <form id="passwordForm">
+              <div class="field"><label for="currentPassword">Mot de passe actuel</label><input id="currentPassword" type="password" autocomplete="current-password" required></div>
+              <div class="field"><label for="newPassword">Nouveau mot de passe</label><input id="newPassword" type="password" autocomplete="new-password" minlength="6" required></div>
+              <div class="field"><label for="confirmPassword">Confirmer</label><input id="confirmPassword" type="password" autocomplete="new-password" minlength="6" required></div>
+              <div style="margin-top:14px"><button class="btn btn-dark btn-block" type="submit">Mettre à jour</button></div>
+            </form>
+          </section>
+
+          <section class="form-card">
+            <h3>Connexions</h3>
+            <div class="detail-kv"><span>Google Sheets</span><span>${sheetsStatus.configured ? 'Connecté' : 'Non configuré'}</span></div>
+            <div class="detail-kv"><span>Yalidine</span><span>${yalidineStatus.configured ? 'Connecté' : 'Non configuré'}</span></div>
+            <div class="detail-kv"><span>Base locale</span><span>JSON</span></div>
+            <div class="detail-kv"><span>Dernière synchro</span><span>${dateTime(status.serverTime)}</span></div>
+            <div class="danger-note" style="margin-top:14px">Sur Render, montez un disque persistant et renseignez <code>DATA_DIR</code> pour conserver réglages, promos et statuts après un redéploiement.</div>
+          </section>
+
+          <section class="form-card">
+            <h3>Sauvegarde</h3>
+            <p>Exportez les réglages, le produit, les promos, les messages et les statuts de commandes au format JSON.</p>
+            <div class="backup-row">
+              <div><strong>eva-touch-backup.json</strong><span>Hors photos (URLs conservées)</span></div>
+              <button class="btn btn-outline btn-sm" data-action="download-backup"><svg class="icon sm"><use href="#a-download"></use></svg> Télécharger</button>
+            </div>
+          </section>
+        </div>
+      </div>`;
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Actions                                                             */
+  /* ------------------------------------------------------------------ */
+
+  function setSection(section) {
+    if (!SECTION_META[section]) return;
+    admin.section = section;
+    closeSidebar();
+    render();
+    updateChrome();
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+
+  function openSidebar() {
+    $('#sidebar').classList.add('open');
+    $('#sidebarOverlay').classList.add('open');
+    document.body.style.overflow = 'hidden';
+  }
+  function closeSidebar() {
+    $('#sidebar').classList.remove('open');
+    $('#sidebarOverlay').classList.remove('open');
+    if (!confirmResolve && !$('#adminModalOverlay').classList.contains('open')) {
+      document.body.style.overflow = '';
+    }
+  }
+
+  async function saveOrderStatus(row) {
+    const select = $('#orderStatusSelect');
+    if (!select) return;
+    await updateOrder(row, { status: select.value });
+  }
+
+  async function updateOrder(row, payload) {
+    try {
+      const result = await api('/admin/orders/' + row, {
+        method: 'PUT',
+        body: payload,
+      });
+      if (result.warnings && result.warnings.length) {
+        toast(result.warnings.join(' '), 'error');
+      } else {
+        toast('Commande mise à jour ✓');
+      }
+      closeModal();
+      await loadData(true);
+    } catch (error) {
+      toast(error.message, 'error');
+    }
+  }
+
+  async function deleteOrder(row) {
+    const order = findOrder(row);
+    const ok = await confirmAction({
+      title: 'Supprimer la commande ?',
+      message: `${
+        order ? order.id : 'Cette commande'
+      } sera retirée de Google Sheets et les articles seront remis en stock. Cette action est irréversible.`,
+      danger: true,
+      ok: 'Supprimer',
+    });
+    if (!ok) return;
+    try {
+      const result = await api('/admin/orders/' + row, { method: 'DELETE' });
+      if (result.warnings && result.warnings.length) {
+        toast(result.warnings.join(' '), 'error');
+      } else {
+        toast('Commande supprimée ✓');
+      }
+      closeModal();
+      await loadData(true);
+    } catch (error) {
+      toast(error.message, 'error');
+    }
+  }
+
+  async function sendToYalidine(row) {
+    const order = findOrder(row);
+    const ok = await confirmAction({
+      title: 'Envoyer vers Yalidine ?',
+      message: `Un colis sera créé pour ${
+        order ? order.name : 'cette commande'
+      }. Le numéro de suivi sera enregistré automatiquement.`,
+      ok: 'Créer le colis',
+    });
+    if (!ok) return;
+    const button = $(`[data-action="send-yalidine"][data-row="${row}"]`);
+    if (button) {
+      button.disabled = true;
+      button.innerHTML = 'Envoi…';
+    }
+    try {
+      const result = await api('/admin/orders/' + row + '/yalidine', {
+        method: 'POST',
+      });
+      toast(
+        result.already
+          ? 'Ce colis existe déjà.'
+          : `Colis créé · ${result.tracking}`
+      );
+      closeModal();
+      await loadData(true);
+    } catch (error) {
+      toast(error.message, 'error');
+      if (button) {
+        button.disabled = false;
+        button.innerHTML =
+          '<svg class="icon sm"><use href="#a-truck"></use></svg> Envoyer vers Yalidine';
+      }
+    }
+  }
+
+  async function saveStock() {
+    const items = $$('[data-stock-input]').map((input) => {
+      const row = input.closest('[data-stock-name]');
+      return {
+        name: row ? row.dataset.stockName : '',
+        stock: Number(input.value) || 0,
+      };
+    });
+    if (!items.length) {
+      toast('Aucune quantité à enregistrer.', 'error');
+      return;
+    }
+    try {
+      const result = await api('/admin/stock', { method: 'PUT', body: { items } });
+      if (result.warnings && result.warnings.length) {
+        toast(result.warnings.join(' '), 'error');
+      } else {
+        toast('Stock enregistré ✓');
+      }
+      await loadData(true);
+    } catch (error) {
+      toast(error.message, 'error');
+    }
+  }
+
+  async function deleteOrphanStock(row, name) {
+    const ok = await confirmAction({
+      title: 'Supprimer cette ligne de stock ?',
+      message: `La ligne « ${name} » sera retirée de Google Sheets. Elle n’est associée à aucune variante du produit.`,
+      danger: true,
+      ok: 'Supprimer',
+    });
+    if (!ok) return;
+    try {
+      await api('/admin/stock/' + row, { method: 'DELETE' });
+      toast('Ligne supprimée ✓');
+      await loadData(true);
+    } catch (error) {
+      toast(error.message, 'error');
+    }
+  }
+
+  async function saveProductForm(form) {
+    const variants = readVariantDrafts().map((variant) => ({
+      id: variant.id,
+      name: String(variant.name || '').trim(),
+      img: String(variant.img || '').trim(),
+      colorCode: variant.colorCode,
+      stock:
+        variant.stock === '' || variant.stock === null
+          ? null
+          : Number(variant.stock),
+    }));
+    if (!variants.length) {
+      toast('Ajoutez au moins une variante.', 'error');
+      return;
+    }
+    try {
+      const result = await api('/admin/product', {
+        method: 'PUT',
+        body: {
+          name: $('#productName').value.trim(),
+          price: Number($('#productPrice').value) || 0,
+          description: $('#productDescription').value.trim(),
+          variants,
+        },
+      });
+      if (result.warnings && result.warnings.length) {
+        toast(result.warnings.join(' '), 'error');
+      } else {
+        toast('Produit enregistré ✓');
+      }
+      // Le seuil d'alerte est un réglage : on l'enregistre aussi.
+      await api('/admin/settings', {
+        method: 'PUT',
+        body: { lowStockThreshold: Number($('#productThreshold').value) || 0 },
+      });
+      closeModal();
+      await loadData(true);
+    } catch (error) {
+      toast(error.message, 'error');
+    }
+  }
+
+  async function savePromoForm(form) {
+    const id = form.dataset.id;
+    const payload = {
+      code: $('#promoCode').value.trim().toUpperCase(),
+      percent: Number($('#promoPercent').value) || 1,
+      active: $('#promoActive').checked,
+    };
+    try {
+      if (id) {
+        await api('/admin/promos/' + encodeURIComponent(id), {
+          method: 'PUT',
+          body: payload,
+        });
+        toast('Code promo mis à jour ✓');
+      } else {
+        await api('/admin/promos', { method: 'POST', body: payload });
+        toast('Code promo créé ✓');
+      }
+      closeModal();
+      await loadData(true);
+    } catch (error) {
+      toast(error.message, 'error');
+    }
+  }
+
+  async function togglePromo(id, active) {
+    try {
+      await api('/admin/promos/' + encodeURIComponent(id), {
+        method: 'PUT',
+        body: { active: Boolean(active) },
+      });
+      toast(active ? 'Code activé ✓' : 'Code désactivé ✓');
+      await loadData(true);
+    } catch (error) {
+      toast(error.message, 'error');
+    }
+  }
+
+  async function deletePromo(id) {
+    const ok = await confirmAction({
+      title: 'Supprimer ce code promo ?',
+      message: 'Le code ne pourra plus être utilisé. Cette action est irréversible.',
+      danger: true,
+      ok: 'Supprimer',
+    });
+    if (!ok) return;
+    try {
+      await api('/admin/promos/' + encodeURIComponent(id), { method: 'DELETE' });
+      toast('Code promo supprimé ✓');
+      await loadData(true);
+    } catch (error) {
+      toast(error.message, 'error');
+    }
+  }
+
+  async function toggleMessage(id, read) {
+    try {
+      await api('/admin/messages/' + encodeURIComponent(id) + '/read', {
+        method: 'PATCH',
+        body: { read: Boolean(read) },
+      });
+      await loadData(true);
+    } catch (error) {
+      toast(error.message, 'error');
+    }
+  }
+
+  async function deleteMessage(id) {
+    const ok = await confirmAction({
+      title: 'Supprimer ce message ?',
+      message: 'Le message sera définitivement supprimé.',
+      danger: true,
+      ok: 'Supprimer',
+    });
+    if (!ok) return;
+    try {
+      await api('/admin/messages/' + encodeURIComponent(id), { method: 'DELETE' });
+      toast('Message supprimé ✓');
+      await loadData(true);
+    } catch (error) {
+      toast(error.message, 'error');
+    }
+  }
+
+  async function markAllRead() {
+    const unread = messages().filter((message) => !message.read);
+    try {
+      await Promise.all(
+        unread.map((message) =>
+          api('/admin/messages/' + encodeURIComponent(message.id) + '/read', {
+            method: 'PATCH',
+            body: { read: true },
+          })
+        )
+      );
+      toast('Messages marqués comme lus ✓');
+      await loadData(true);
+    } catch (error) {
+      toast(error.message, 'error');
+    }
+  }
+
+  async function saveSettingsForm() {
+    const payload = {
+      brandName: $('#settingBrand').value.trim(),
+      currency: $('#settingCurrency').value.trim(),
+      instagram: $('#settingInstagram').value.trim(),
+      tiktok: $('#settingTiktok').value.trim(),
+      phone: $('#settingPhone').value.trim(),
+      email: $('#settingEmail').value.trim(),
+      orderPrefix: $('#settingPrefix').value.trim(),
+      storeWilaya: $('#settingStoreWilaya').value.trim(),
+      lowStockThreshold: Number($('#settingThreshold').value) || 0,
+    };
+    try {
+      await api('/admin/settings', { method: 'PUT', body: payload });
+      toast('Réglages enregistrés ✓');
+      await loadData(true);
+    } catch (error) {
+      toast(error.message, 'error');
+    }
+  }
+
+  async function savePasswordForm() {
+    const current = $('#currentPassword').value;
+    const next = $('#newPassword').value;
+    const confirm = $('#confirmPassword').value;
+    if (next !== confirm) {
+      toast('Les deux mots de passe ne correspondent pas.', 'error');
+      return;
+    }
+    try {
+      await api('/admin/password', {
+        method: 'POST',
+        body: { current, next },
+      });
+      toast('Mot de passe mis à jour ✓');
+      $('#passwordForm').reset();
+    } catch (error) {
+      toast(error.message, 'error');
+    }
+  }
+
+  async function downloadBackup() {
+    try {
+      const response = await fetch(API + '/admin/backup', {
+        headers: authHeaders(),
+      });
+      if (!response.ok) throw new Error('Téléchargement impossible.');
+      const blob = await response.blob();
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `eva-touch-backup-${new Date()
+        .toISOString()
+        .slice(0, 10)}.json`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (error) {
+      toast(error.message, 'error');
+    }
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Délégation d'événements                                             */
+  /* ------------------------------------------------------------------ */
+
+  document.addEventListener('click', async (event) => {
+    const sideLink = event.target.closest('.side-link[data-section]');
+    if (sideLink) {
+      setSection(sideLink.dataset.section);
+      return;
+    }
+
+    const target = event.target.closest('[data-action]');
+    if (!target) return;
+    const action = target.dataset.action;
+
+    if (action === 'section') {
+      setSection(target.dataset.section);
+      return;
+    }
+    if (action === 'refresh') {
+      await loadData();
+      return;
+    }
+    if (action === 'close-modal') {
+      closeModal();
+      return;
+    }
+    if (action === 'order-status') {
+      admin.orderStatus = target.dataset.status;
+      renderOrders();
+      return;
+    }
+    if (action === 'open-order') {
+      openOrderDetail(target.dataset.row);
+      return;
+    }
+    if (action === 'copy') {
+      await copyValue(target.dataset.copy);
+      return;
+    }
+    if (action === 'send-yalidine') {
+      await sendToYalidine(target.dataset.row);
+      return;
+    }
+    if (action === 'delete-order') {
+      await deleteOrder(target.dataset.row);
+      return;
+    }
+    if (action === 'save-order-status') {
+      await saveOrderStatus(target.dataset.row);
+      return;
+    }
+    if (action === 'save-order-note') {
+      const note = $('#orderNote');
+      await updateOrder(target.dataset.row, { note: note ? note.value : '' });
+      return;
+    }
+    if (action === 'message-filter') {
+      admin.messageFilter = target.dataset.filter;
+      renderMessages();
+      return;
+    }
+    if (action === 'toggle-message') {
+      await toggleMessage(target.dataset.id, target.dataset.read === '1');
+      return;
+    }
+    if (action === 'delete-message') {
+      await deleteMessage(target.dataset.id);
+      return;
+    }
+    if (action === 'mark-all-read') {
+      await markAllRead();
+      return;
+    }
+    if (action === 'edit-product') {
+      openProductEditor();
+      return;
+    }
+    if (action === 'add-variant') {
+      productDraft = readVariantDrafts();
+      productDraft.push({
+        id: '',
+        name: '',
+        colorCode: '#7a2e44',
+        img: '',
+        stock: '',
+      });
+      renderVariantEditor();
+      return;
+    }
+    if (action === 'remove-variant') {
+      productDraft = readVariantDrafts();
+      productDraft.splice(Number(target.dataset.index), 1);
+      renderVariantEditor();
+      return;
+    }
+    if (action === 'save-stock') {
+      await saveStock();
+      return;
+    }
+    if (action === 'delete-orphan-stock') {
+      await deleteOrphanStock(target.dataset.row, target.dataset.name);
+      return;
+    }
+    if (action === 'new-promo') {
+      openPromoModal();
+      return;
+    }
+    if (action === 'edit-promo') {
+      openPromoModal(target.dataset.id);
+      return;
+    }
+    if (action === 'toggle-promo') {
+      await togglePromo(target.dataset.id, target.dataset.active === '1');
+      return;
+    }
+    if (action === 'delete-promo') {
+      await deletePromo(target.dataset.id);
+      return;
+    }
+    if (action === 'download-backup') {
+      await downloadBackup();
+    }
+  });
+
+  document.addEventListener('submit', async (event) => {
+    const form = event.target;
+    if (form.id === 'loginForm') {
+      event.preventDefault();
+      return;
+    }
+    if (
+      [
+        'periodForm',
+        'productForm',
+        'promoForm',
+        'settingsForm',
+        'passwordForm',
+        'stockForm',
+      ].includes(form.id)
+    ) {
+      event.preventDefault();
+    }
+
+    if (form.id === 'periodForm') {
+      const from = $('#customFrom').value;
+      const to = $('#customTo').value;
+      if (!from || !to || from > to) {
+        toast('Choisissez une période valide.', 'error');
+        return;
+      }
+      admin.period = 'custom';
+      admin.customFrom = from;
+      admin.customTo = to;
+      closeModal();
+      render();
+      updateChrome();
+      return;
+    }
+    if (form.id === 'productForm') {
+      await saveProductForm(form);
+      return;
+    }
+    if (form.id === 'promoForm') {
+      await savePromoForm(form);
+      return;
+    }
+    if (form.id === 'settingsForm') {
+      await saveSettingsForm();
+      return;
+    }
+    if (form.id === 'passwordForm') {
+      await savePasswordForm();
+      return;
+    }
+    if (form.id === 'stockForm') {
+      await saveStock();
+    }
+  });
+
+  $('#adminModalOverlay').addEventListener('click', (event) => {
+    if (event.target === $('#adminModalOverlay')) closeModal();
+  });
+  $('#adminConfirmCancel').addEventListener('click', () => resolveConfirm(false));
+  $('#adminConfirmOk').addEventListener('click', () => resolveConfirm(true));
+  $('#adminConfirmOverlay').addEventListener('click', (event) => {
+    if (event.target === $('#adminConfirmOverlay')) resolveConfirm(false);
+  });
+  document.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape') return;
+    if (confirmResolve) resolveConfirm(false);
+    else if ($('#adminModalOverlay').classList.contains('open')) closeModal();
+    else closeSidebar();
+  });
+
+  $('#adminModalClose').addEventListener('click', closeModal);
+  $('#openSidebar').addEventListener('click', openSidebar);
+  $('#closeSidebar').addEventListener('click', closeSidebar);
+  $('#sidebarOverlay').addEventListener('click', closeSidebar);
+  $('#refreshBtn').addEventListener('click', () => loadData());
+
+  $('#globalSearch').addEventListener('input', (event) => {
+    admin.orderSearch = event.target.value;
+    if (admin.section !== 'orders') {
+      admin.section = 'orders';
+      render();
+      updateChrome();
+    }
+    const input = $('#orderSearchInput');
+    if (input && input.value !== admin.orderSearch) input.value = admin.orderSearch;
+    filterOrderRows();
+  });
+
+  $('#logoutBtn').addEventListener('click', async () => {
+    try {
+      await api('/admin/logout', { method: 'POST' });
+    } catch {
+      /* la session est stateless, on efface quand même */
+    }
+    setLoggedOut();
+  });
+
+  $('#togglePassword').addEventListener('click', () => {
+    const input = $('#loginPassword');
+    input.type = input.type === 'password' ? 'text' : 'password';
+  });
+
+  $('#loginForm').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const button = $('#loginSubmit');
+    const errorBox = $('#loginError');
+    errorBox.classList.remove('show');
+    button.disabled = true;
+    button.textContent = 'Connexion…';
+    try {
+      const data = await api('/admin/login', {
+        method: 'POST',
+        body: { password: $('#loginPassword').value },
+      });
+      admin.token = data.token;
+      localStorage.setItem(TOKEN_KEY, data.token);
+      setLoggedIn();
+      await loadData();
+    } catch (error) {
+      errorBox.textContent = error.message;
+      errorBox.classList.add('show');
+    } finally {
+      button.disabled = false;
+      button.textContent = 'Se connecter';
+    }
+  });
+
+  /* ------------------------------------------------------------------ */
+  /* Démarrage                                                           */
+  /* ------------------------------------------------------------------ */
+
+  $('#loginYear').textContent = new Date().getFullYear();
+
+  (async function boot() {
+    if (!admin.token) {
+      setLoggedOut();
+      return;
+    }
+    try {
+      const session = await api('/admin/session');
+      if (!session.authenticated) {
+        setLoggedOut();
+        return;
+      }
+      setLoggedIn();
+      await loadData();
+    } catch {
+      setLoggedOut();
+    }
+  })();
+})();
