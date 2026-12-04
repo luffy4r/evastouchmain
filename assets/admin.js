@@ -16,12 +16,19 @@
       : 'https://eva-touch-cod-backend.onrender.com');
   const API = API_BASE.replace(/\/$/, '') + '/api';
   const TOKEN_KEY = 'eva_admin_token';
-  const STATUSES = ['nouvelle', 'confirmée', 'expédiée', 'livrée', 'annulée'];
+  const STATUSES = [
+    'nouvelle',
+    'en préparation',
+    'confirmée',
+    'expédiée',
+    'livrée',
+    'annulée',
+  ];
   const PERIODS = {
     today: "Aujourd'hui",
     '7d': '7 derniers jours',
     '30d': '30 derniers jours',
-    all: 'Tout l’historique',
+    all: 'Tout / Depuis le début',
     custom: 'Période personnalisée',
   };
 
@@ -41,6 +48,9 @@
     messageFilter: 'all',
     loading: false,
   };
+
+  let yalidineAutoSyncDone = false;
+  let yalidineSyncing = false;
 
   /* ------------------------------------------------------------------ */
   /* Utilitaires                                                         */
@@ -130,9 +140,18 @@
       .toUpperCase();
   }
 
+  function statusSlug(status) {
+    return String(status || '')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^a-z0-9]+/gi, '-')
+      .replace(/^-+|-+$/g, '')
+      .toLowerCase();
+  }
+
   function statusBadge(status) {
     const value = STATUSES.includes(status) ? status : 'nouvelle';
-    return `<span class="status-badge ${esc(value)}">${esc(value)}</span>`;
+    return `<span class="status-badge ${statusSlug(value)}">${esc(value)}</span>`;
   }
 
   function stockBadge(stock, threshold) {
@@ -306,6 +325,7 @@
       admin.data = await api('/admin/bootstrap');
       render();
       updateChrome();
+      maybeSyncYalidine();
     } catch (error) {
       toast(error.message, 'error');
       if (!admin.data) {
@@ -313,6 +333,68 @@
       }
     } finally {
       admin.loading = false;
+    }
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Synchronisation Yalidine                                            */
+  /* ------------------------------------------------------------------ */
+
+  function yalidineStatus() {
+    return (admin.data && admin.data.status && admin.data.status.yalidine) || {};
+  }
+
+  function maybeSyncYalidine() {
+    if (yalidineAutoSyncDone) return;
+    if (!yalidineStatus().configured) return;
+    yalidineAutoSyncDone = true;
+    syncYalidine(false);
+  }
+
+  async function syncYalidine(force) {
+    if (yalidineSyncing) return;
+    yalidineSyncing = true;
+    const button = force ? $('[data-action="sync-yalidine"]') : null;
+    if (button) {
+      button.disabled = true;
+      button.dataset.label = button.innerHTML;
+      button.innerHTML = 'Synchronisation…';
+    }
+    try {
+      const result = await api('/admin/yalidine/sync', {
+        method: 'POST',
+        body: { force: Boolean(force) },
+      });
+      if (result.running) {
+        if (force) toast('Synchronisation Yalidine déjà en cours…');
+        return;
+      }
+      if (force || (result.updated || 0) > 0) {
+        await loadData(true);
+      }
+      if (force) {
+        const parts = [];
+        if (typeof result.checked === 'number') {
+          parts.push(`${result.checked} colis vérifiés`);
+        }
+        if (typeof result.updated === 'number') {
+          parts.push(`${result.updated} mis à jour`);
+        }
+        if (result.notFound) parts.push(`${result.notFound} introuvables`);
+        toast(
+          parts.length
+            ? `Yalidine : ${parts.join(' · ')}`
+            : 'Yalidine synchronisé ✓'
+        );
+      }
+    } catch (error) {
+      if (force) toast(error.message, 'error');
+    } finally {
+      yalidineSyncing = false;
+      if (button && button.isConnected) {
+        button.disabled = false;
+        if (button.dataset.label) button.innerHTML = button.dataset.label;
+      }
     }
   }
 
@@ -806,18 +888,29 @@
       <div class="page-greeting">
         <div><h2>Commandes</h2><p>${list.length} commande${
           list.length > 1 ? 's' : ''
-        } · ${esc(bounds().label)}</p></div>
-        <div class="period-picker">
-          <select class="admin-select" id="ordersPeriod" aria-label="Période">
-            ${Object.keys(PERIODS)
-              .map(
-                (key) =>
-                  `<option value="${key}" ${
-                    admin.period === key ? 'selected' : ''
-                  }>${esc(PERIODS[key])}</option>`
-              )
-              .join('')}
-          </select>
+        } · ${esc(bounds().label)}${
+          yalidineStatus().lastSync
+            ? ` · Yalidine ${esc(timeAgo(yalidineStatus().lastSync))}`
+            : ''
+        }</p></div>
+        <div class="orders-header-actions">
+          ${
+            yalidineStatus().configured
+              ? `<button class="btn btn-outline btn-sm" data-action="sync-yalidine"><svg class="icon sm"><use href="#a-refresh"></use></svg> Synchroniser Yalidine</button>`
+              : ''
+          }
+          <div class="period-picker">
+            <select class="admin-select" id="ordersPeriod" aria-label="Période">
+              ${Object.keys(PERIODS)
+                .map(
+                  (key) =>
+                    `<option value="${key}" ${
+                      admin.period === key ? 'selected' : ''
+                    }>${esc(PERIODS[key])}</option>`
+                )
+                .join('')}
+            </select>
+          </div>
         </div>
       </div>
 
@@ -1028,12 +1121,28 @@
 
             <div class="detail-section">
               <h4>Statut</h4>
+              <div style="display:flex;align-items:center;gap:10px;margin-bottom:10px;flex-wrap:wrap">
+                ${statusBadge(order.status)}
+                ${
+                  order.yalidineStatusLabel
+                    ? `<span class="table-muted">Yalidine : ${esc(
+                        order.yalidineStatusLabel
+                      )}${
+                        order.yalidineSyncedAt
+                          ? ` · ${esc(timeAgo(order.yalidineSyncedAt))}`
+                          : ''
+                      }</span>`
+                    : ''
+                }
+              </div>
               <div class="admin-toolbar" style="margin-bottom:0">
                 <select class="admin-select" id="orderStatusSelect">
                   ${STATUSES.map(
                     (status) =>
                       `<option value="${status}" ${
-                        order.status === status ? 'selected' : ''
+                        (order.sheetStatus || order.status) === status
+                          ? 'selected'
+                          : ''
                       }>${esc(status)}</option>`
                   ).join('')}
                 </select>
@@ -1041,7 +1150,7 @@
                   order.row
                 }">Mettre à jour</button>
               </div>
-              <p class="hint" style="margin-top:8px">Une annulation remet automatiquement les articles en stock. Réactiver une commande annulée redécrémente le stock.</p>
+              <p class="hint" style="margin-top:8px">Une nouvelle commande arrive en « nouvelle » : passez-la manuellement en « en préparation ». Ensuite Yalidine met à jour « expédiée », « livrée » ou le retour automatiquement. Une annulation manuelle reste prioritaire. Une annulation remet les articles en stock ; réactiver une commande annulée redécrémente le stock.</p>
             </div>
 
             <div class="detail-section">
@@ -2022,6 +2131,10 @@
     }
     if (action === 'refresh') {
       await loadData();
+      return;
+    }
+    if (action === 'sync-yalidine') {
+      await syncYalidine(true);
       return;
     }
     if (action === 'close-modal') {

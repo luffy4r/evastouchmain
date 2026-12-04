@@ -112,6 +112,7 @@ button, input, select, textarea { font-family: inherit; }
 
 /* ------------------------------ Tableau de bord ------------------------------ */
 .page-greeting { display: flex; justify-content: space-between; align-items: flex-end; gap: 12px 20px; flex-wrap: wrap; margin: 0 0 22px; position: relative; overflow: visible; z-index: 50; }
+.orders-header-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .page-greeting h2 { font-size: 34px; line-height: 1.15; }
 .page-greeting p { color: var(--muted); font-size: 13px; margin-top: 4px; }
 .date-chip { padding: 8px 14px; border: 1px solid var(--line); background: var(--paper); font-size: 11px; letter-spacing: .06em; text-transform: capitalize; color: var(--muted); }
@@ -203,6 +204,7 @@ button, input, select, textarea { font-family: inherit; }
 .stock-badge.out { background: #fdecea; color: var(--red); }
 .status-badge { display: inline-block; padding: 4px 10px; font-size: 10px; letter-spacing: .1em; text-transform: uppercase; border-radius: 2px; background: var(--cream-2); color: var(--muted); white-space: nowrap; }
 .status-badge.nouvelle { background: #faf3e6; color: var(--gold-deep); }
+.status-badge.en-preparation { background: #fff3e0; color: #b26a00; }
 .status-badge.confirmée { background: #e9f0f8; color: var(--blue); }
 .status-badge.expédiée { background: #efeaf6; color: #5b4690; }
 .status-badge.livrée { background: #eaf3ee; color: var(--green); }
@@ -819,6 +821,7 @@ body { background: var(--cream); }
 .status-badge { border-radius: 999px; }
 .stock-badge { border-radius: 999px; }
 .status-badge.nouvelle { background: #fdf0f4; color: var(--gold); }
+.status-badge.en-preparation { background: #fff4e5; color: #b26a00; }
 .status-badge.confirmée { background: #eef3fb; color: var(--blue); }
 .status-badge.expédiée { background: #f2eef9; color: #68489a; }
 .status-badge.livrée { background: #eaf5ef; color: var(--green); }
