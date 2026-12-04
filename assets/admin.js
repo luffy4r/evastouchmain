@@ -13,7 +13,7 @@
     window.EVA_ADMIN_API ||
     (LOCAL_HOSTS.includes(window.location.hostname)
       ? 'http://localhost:3000'
-      : 'https://eva-touch-cod-backend-jh4e.onrender.com');
+      : 'https://eva-touch-cod-backend.onrender.com');
   const API = API_BASE.replace(/\/$/, '') + '/api';
   const TOKEN_KEY = 'eva_admin_token';
   const STATUSES = ['nouvelle', 'confirmée', 'expédiée', 'livrée', 'annulée'];

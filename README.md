@@ -17,7 +17,7 @@ Site vitrine et checkout COD d'Eva's Touch, servi par **GitHub Pages** sur
 Le site public appelle l'API du backend sur :
 
 ```
-https://eva-touch-cod-backend-jh4e.onrender.com/api
+https://eva-touch-cod-backend.onrender.com/api
 ```
 
 Le dashboard utilise la même API par défaut. Pour tester contre un backend
