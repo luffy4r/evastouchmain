@@ -369,7 +369,7 @@
         if (force) toast('Synchronisation Yalidine déjà en cours…');
         return;
       }
-      if (force || (result.updated || 0) > 0) {
+      if (force || (!result.cached && (result.updated || 0) > 0)) {
         await loadData(true);
       }
       if (force) {
