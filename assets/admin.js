@@ -381,10 +381,15 @@
           parts.push(`${result.updated} mis à jour`);
         }
         if (result.notFound) parts.push(`${result.notFound} introuvables`);
+        if (result.errors && result.errors.length) {
+          parts.push(`${result.errors.length} erreur(s)`);
+          console.warn('Yalidine sync:', result.errors);
+        }
         toast(
           parts.length
             ? `Yalidine : ${parts.join(' · ')}`
-            : 'Yalidine synchronisé ✓'
+            : 'Yalidine synchronisé ✓',
+          result.errors && result.errors.length ? 'error' : undefined
         );
       }
     } catch (error) {
