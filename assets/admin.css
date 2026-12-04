@@ -787,7 +787,7 @@ body { background: var(--cream); }
 .login-foot { color: var(--muted-2); }
 
 .sidebar { background: linear-gradient(175deg, #2b1620 0%, #3a1c2a 58%, #4a2131 100%); }
-.sidebar-brand img { width: auto; height: 36px; max-width: 150px; object-fit: contain; background: #fff; border-radius: 10px; padding: 5px 8px; }
+.sidebar-brand img { width: auto; height: 44px; max-width: 150px; object-fit: contain; background: transparent; border-radius: 0; padding: 0; }
 .sidebar-badge { background: var(--gold-soft); color: var(--gold-deep); }
 .side-link.active { background: rgba(232,167,184,.16); color: #fff; box-shadow: inset 2px 0 0 var(--gold-soft); }
 .side-pill { background: var(--gold-soft); color: var(--gold-deep); }
