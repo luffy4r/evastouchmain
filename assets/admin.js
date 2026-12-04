@@ -381,6 +381,7 @@
           parts.push(`${result.updated} mis à jour`);
         }
         if (result.notFound) parts.push(`${result.notFound} introuvables`);
+        if (result.failed) parts.push(`${result.failed} en échec`);
         if (result.errors && result.errors.length) {
           parts.push(`${result.errors.length} erreur(s)`);
           console.warn('Yalidine sync:', result.errors);
