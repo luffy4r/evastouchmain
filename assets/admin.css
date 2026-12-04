@@ -1061,7 +1061,7 @@ body { background: var(--cream); }
 }
 .order-edit-item-row input[type="number"]:focus { outline: none; border-color: var(--gold); }
 .order-edit-item-row .row-btn { flex: none; }
-.order-edit-force {
+.field label.order-edit-force {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -1070,7 +1070,14 @@ body { background: var(--cream); }
   text-transform: none;
   letter-spacing: 0;
 }
-.order-edit-force input { accent-color: var(--gold); }
+.field label.order-edit-force input[type="checkbox"] {
+  width: auto;
+  flex: none;
+  padding: 0;
+  border: 0;
+  background: none;
+  accent-color: var(--gold);
+}
 .order-edit-recalc {
   display: flex;
   align-items: center;
