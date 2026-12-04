@@ -154,6 +154,50 @@
     return `<span class="status-badge ${statusSlug(value)}">${esc(value)}</span>`;
   }
 
+  function shortOrderNumber(order) {
+    const id = String((order && order.id) || '');
+    const part = id.includes('-') ? id.slice(id.lastIndexOf('-') + 1) : id;
+    const trimmed = part.replace(/^0+(?=\d)/, '');
+    return trimmed || part;
+  }
+
+  function statusSelect(order) {
+    const value = STATUSES.includes(order.status) ? order.status : 'nouvelle';
+    return `<select class="status-select status-badge ${statusSlug(
+      value
+    )}" data-order-status-select data-row="${order.row}" aria-label="Statut de ${esc(
+      order.id
+    )}">
+      ${STATUSES.map(
+        (status) =>
+          `<option value="${status}" ${
+            status === value ? 'selected' : ''
+          }>${esc(status)}</option>`
+      ).join('')}
+    </select>`;
+  }
+
+  function serializeItems(items) {
+    return (items || [])
+      .map((item) => ({
+        variant: String(item.variant || '').trim(),
+        quantity: Math.max(1, Math.round(Number(item.quantity) || 1)),
+      }))
+      .filter((item) => item.variant)
+      .map((item) => `(${item.variant})*${item.quantity}`)
+      .join(', ');
+  }
+
+  function buildOrderAddress({ code, wilaya, commune, type, detail }) {
+    const head = [code, wilaya, commune]
+      .map((part) => String(part || '').trim())
+      .filter(Boolean)
+      .join(' - ');
+    const inside = String(detail || '').trim();
+    if (!inside) return head;
+    return `${head} (${type === 'bureau' ? `Bureau : ${inside}` : inside})`;
+  }
+
   function stockBadge(stock, threshold) {
     if (stock === null || stock === undefined) {
       return '<span class="stock-badge">non synchronisé</span>';
@@ -173,10 +217,38 @@
     const head = match ? match[1] : text;
     const detail = match ? match[2].trim() : '';
     const parts = head.split(' - ').map((part) => part.trim()).filter(Boolean);
+    let code = '';
+    let wilaya = '';
+    let commune = '';
+    if (parts.length >= 3 && /^\d+$/.test(parts[0])) {
+      code = parts[0];
+      wilaya = parts[1];
+      commune = parts.slice(2).join(' - ');
+    } else {
+      wilaya = parts[0] || '';
+      commune = parts.slice(1).join(' - ');
+    }
+    const isStopdesk = /^\s*bureau\s*:/i.test(detail);
+    const deskName = isStopdesk
+      ? detail.replace(/^\s*bureau\s*:\s*/i, '').trim()
+      : '';
     return {
-      wilaya: parts[1] || parts[0] || '',
-      commune: parts.slice(2).join(' - ') || '',
+      code,
+      wilaya,
+      commune,
       detail,
+      isStopdesk,
+      deskName,
+    };
+  }
+
+  function deliveryInfo(order) {
+    const location = locationParts(order.address);
+    return {
+      ...location,
+      label: location.isStopdesk
+        ? `Bureau : ${location.deskName}`.trim()
+        : location.detail || order.address || 'Adresse non renseignée',
     };
   }
 
@@ -813,13 +885,15 @@
 
   function recentOrdersTable(list) {
     return `<div class="table-wrap"><table class="data-table">
-      <thead><tr><th>Commande</th><th>Client</th><th>Total</th><th>Statut</th></tr></thead>
+      <thead><tr><th>N°</th><th>Client</th><th>Total</th><th>Statut</th></tr></thead>
       <tbody>${list
         .map(
           (order) => `<tr>
             <td><button class="panel-link" data-action="open-order" data-row="${
               order.row
-            }">${esc(order.id)}</button><div class="table-muted">${esc(
+            }" title="${esc(order.id)}">${esc(
+            shortOrderNumber(order)
+          )}</button><div class="table-muted">${esc(
             dateTime(order.date)
           )}</div></td>
             <td><div class="order-customer"><strong>${esc(
@@ -872,6 +946,7 @@
     if (!query) return true;
     return [
       order.id,
+      shortOrderNumber(order),
       order.name,
       order.phone,
       order.address,
@@ -951,7 +1026,7 @@
           ${
             list.length
               ? `<div class="table-wrap"><table class="data-table" id="ordersTable">
-                  <thead><tr><th>Commande</th><th>Date</th><th>Client</th><th>Livraison</th><th>Articles</th><th class="num">Total</th><th>Statut</th><th>Suivi</th><th></th></tr></thead>
+                  <thead><tr><th>N°</th><th>Date</th><th>Client</th><th>Livraison</th><th>Articles</th><th class="num">Total</th><th>Statut</th><th>Suivi</th><th></th></tr></thead>
                   <tbody>${list.map((order) => orderRowHtml(order)).join('')}</tbody>
                 </table></div>
                 <div id="ordersTableEmpty" hidden>${emptyInline(
@@ -996,41 +1071,56 @@
   }
 
   function orderRowHtml(order) {
-    const location = locationParts(order.address);
-    const itemsLabel = (order.items || [])
-      .map((item) => `${item.quantity}× ${item.variant}`)
-      .join(', ');
+    const delivery = deliveryInfo(order);
+    const items =
+      order.items && order.items.length
+        ? order.items
+        : order.products
+        ? [{ variant: order.products, quantity: 1 }]
+        : [];
+    const itemsHtml = items.length
+      ? items
+          .map(
+            (item) =>
+              `<span class="order-item-line">${esc(
+                `${item.quantity}× ${item.variant}`
+              )}</span>`
+          )
+          .join('')
+      : '<span class="table-muted">—</span>';
+    const search = [
+      order.id,
+      shortOrderNumber(order),
+      order.name,
+      order.phone,
+      order.address,
+      order.products,
+      order.tracking,
+      order.status,
+    ].join(' ');
     return `<tr data-order-item data-row="${
       order.row
-    }" data-search="${esc(
-      [
-        order.id,
-        order.name,
-        order.phone,
-        order.address,
-        order.products,
-        order.tracking,
-        order.status,
-      ].join(' ')
-    )}" data-status="${esc(order.status)}">
+    }" data-search="${esc(search)}" data-status="${esc(order.status)}">
       <td><button class="panel-link" data-action="open-order" data-row="${
         order.row
-      }">${esc(order.id)}</button></td>
+      }" title="${esc(order.id)}">${esc(shortOrderNumber(order))}</button></td>
       <td class="table-nowrap"><div>${esc(shortDate(order.date))}</div><div class="table-muted">${esc(
       dateTime(order.date)
     )}</div></td>
       <td><div class="order-customer"><strong>${esc(
         order.name
       )}</strong><small>${esc(order.phone || 'Téléphone manquant')}</small></div></td>
-      <td><div>${esc(location.wilaya || '—')}</div><div class="table-muted">${esc(
-      location.commune || ''
-    )}</div></td>
-      <td><div class="table-muted" style="max-width:220px;white-space:normal">${esc(
-        itemsLabel || order.products || '—'
-      )}</div></td>
+      <td class="delivery-cell">
+        <div class="delivery-wilaya">${esc(delivery.wilaya || '—')}</div>
+        <div class="delivery-commune">${esc(delivery.commune || '')}</div>
+        <div class="delivery-detail" title="${esc(
+          delivery.label
+        )}">${esc(delivery.label)}</div>
+      </td>
+      <td><div class="order-items-list">${itemsHtml}</div></td>
       <td class="num">${money(order.total, order.currency)}</td>
-      <td>${statusBadge(order.status)}</td>
-      <td>${
+      <td class="status-cell">${statusSelect(order)}</td>
+      <td class="tracking-cell">${
         order.tracking
           ? `<button class="panel-link" data-action="copy" data-copy="${esc(
               order.tracking
@@ -1046,9 +1136,11 @@
             ? ''
             : `<button class="row-btn" data-action="send-yalidine" data-row="${order.row}" title="Envoyer vers Yalidine"><svg class="icon"><use href="#a-truck"></use></svg></button>`
         }
-        <button class="row-btn danger" data-action="delete-order" data-row="${
-          order.row
-        }" title="Supprimer"><svg class="icon"><use href="#a-trash"></use></svg></button>
+        ${
+          order.status === 'nouvelle'
+            ? `<button class="row-btn danger" data-action="delete-order" data-row="${order.row}" title="Supprimer"><svg class="icon"><use href="#a-trash"></use></svg></button>`
+            : ''
+        }
       </div></td>
     </tr>`;
   }
@@ -1075,11 +1167,20 @@
       toast('Commande introuvable, actualisez la page.', 'error');
       return;
     }
-    const location = locationParts(order.address);
+    const delivery = deliveryInfo(order);
     const items = order.items && order.items.length
       ? order.items
       : [{ variant: order.products || 'Articles', quantity: 1 }];
     const threshold = Number(settings().lowStockThreshold) || 5;
+    const totalQty = items.reduce(
+      (sum, item) => sum + (Number(item.quantity) || 0),
+      0
+    );
+    const unitPrice = Number(order.unitPrice) || 0;
+    const deliveryFee = Number(order.deliveryFee) || 0;
+    const subtotal = unitPrice
+      ? Math.round(unitPrice * totalQty * 100) / 100
+      : order.total;
 
     openModal(`
       <div class="modal-head">
@@ -1107,7 +1208,8 @@
                       item.quantity
                     }</small></div>
                     <div class="order-item-price">${money(
-                      (Number(product().price) || 0) * item.quantity,
+                      (unitPrice || Number(product().price) || 0) *
+                        item.quantity,
                       order.currency
                     )}</div>
                   </div>`;
@@ -1115,9 +1217,17 @@
                 .join('')}
               <div class="order-totals">
                 <div class="order-total-row"><span>Sous-total</span><span>${money(
-                  order.total,
+                  subtotal,
                   order.currency
                 )}</span></div>
+                ${
+                  deliveryFee
+                    ? `<div class="order-total-row"><span>Frais de livraison</span><span>${money(
+                        deliveryFee,
+                        order.currency
+                      )}</span></div>`
+                    : ''
+                }
                 <div class="order-total-row grand"><span>Total encaissé</span><span>${money(
                   order.total,
                   order.currency
@@ -1146,9 +1256,7 @@
                   ${STATUSES.map(
                     (status) =>
                       `<option value="${status}" ${
-                        (order.sheetStatus || order.status) === status
-                          ? 'selected'
-                          : ''
+                        order.status === status ? 'selected' : ''
                       }>${esc(status)}</option>`
                   ).join('')}
                 </select>
@@ -1194,16 +1302,16 @@
             <div class="detail-section" style="margin-top:18px">
               <h4>Livraison</h4>
               <div class="detail-kv"><span>Wilaya</span><span>${esc(
-                location.wilaya || '—'
+                delivery.wilaya || '—'
               )}</span></div>
               <div class="detail-kv"><span>Commune</span><span>${esc(
-                location.commune || '—'
+                delivery.commune || '—'
               )}</span></div>
               <div class="detail-kv"><span>Type</span><span>${
-                /bureau/i.test(location.detail) ? 'Bureau Yalidine' : 'À domicile'
+                delivery.isStopdesk ? 'Bureau / Stop Desk' : 'À domicile'
               }</span></div>
               <div style="margin-top:8px;font-size:12.5px;line-height:1.55;color:var(--muted)">${esc(
-                location.detail || order.address || 'Adresse non renseignée'
+                delivery.label || 'Adresse non renseignée'
               )}</div>
             </div>
 
@@ -1227,20 +1335,337 @@
 
             <div class="detail-section">
               <h4>Zone sensible</h4>
-              <button class="btn btn-danger btn-sm" data-action="delete-order" data-row="${
-                order.row
-              }"><svg class="icon sm"><use href="#a-trash"></use></svg> Supprimer la commande</button>
-              <p class="hint" style="margin-top:8px">La suppression retire la ligne de Google Sheets et remet les articles en stock.</p>
+              ${
+                order.status === 'nouvelle'
+                  ? `<button class="btn btn-danger btn-sm" data-action="delete-order" data-row="${
+                      order.row
+                    }"><svg class="icon sm"><use href="#a-trash"></use></svg> Supprimer la commande</button>
+                     <p class="hint" style="margin-top:8px">La suppression retire la ligne de Google Sheets et remet les articles en stock.</p>`
+                  : `<p class="hint">La suppression n’est possible que pour une commande au statut « nouvelle ».</p>`
+              }
             </div>
           </div>
         </div>
         <div class="modal-footer">
           <button class="btn btn-outline" data-action="close-modal">Fermer</button>
+          <button class="btn btn-dark" data-action="edit-order" data-row="${
+            order.row
+          }"><svg class="icon sm"><use href="#a-edit"></use></svg> Modifier la commande</button>
           <button class="btn btn-gold" data-action="save-order-status" data-row="${
             order.row
           }">Enregistrer le statut</button>
         </div>
       </div>`);
+  }
+
+  let orderEditItems = [];
+  let orderEditItemsDirty = false;
+
+  function openOrderEditor(row) {
+    const order = findOrder(row);
+    if (!order) {
+      toast('Commande introuvable, actualisez la page.', 'error');
+      return;
+    }
+    const delivery = deliveryInfo(order);
+    const items =
+      order.items && order.items.length
+        ? order.items.map((item) => ({ ...item }))
+        : [{ variant: order.products || 'Articles', quantity: 1 }];
+    orderEditItems = items;
+    orderEditItemsDirty = false;
+
+    const totalQty = items.reduce(
+      (sum, item) => sum + (Number(item.quantity) || 0),
+      0
+    );
+    const productPrice = Number(product().price) || 0;
+    const unitPrice =
+      Number(order.unitPrice) ||
+      (totalQty ? order.total / totalQty : productPrice);
+    const derivedFee = Math.max(
+      0,
+      Math.round((order.total - unitPrice * totalQty) * 100) / 100
+    );
+    const deliveryFee = Number(order.deliveryFee) || derivedFee;
+    const computed = Math.round((unitPrice * totalQty + deliveryFee) * 100) / 100;
+    const forceTotal =
+      order.totalOverride === true || Math.abs(computed - order.total) > 0.01;
+    const total = forceTotal ? order.total : computed;
+    const detail = delivery.isStopdesk ? delivery.deskName : delivery.detail;
+
+    openModal(
+      `<div class="modal-head">
+        <h2>Modifier ${esc(order.id)}</h2>
+        <p>Corrigez les articles, les montants et les informations de livraison.</p>
+      </div>
+      <form id="orderEditForm" class="modal-body" data-row="${order.row}" novalidate>
+        <div class="form-section">
+          <div class="form-section-head"><div><h3>Client &amp; livraison</h3><p>Nom, téléphone et adresse utilisés pour la livraison.</p></div></div>
+          <div class="form-grid">
+            <div class="field"><label for="editOrderName">Nom</label><input id="editOrderName" value="${esc(
+              order.name
+            )}" required maxlength="120"></div>
+            <div class="field"><label for="editOrderPhone">Téléphone</label><input id="editOrderPhone" value="${esc(
+              order.phone
+            )}" required maxlength="30"></div>
+            <div class="field"><label for="editOrderWilaya">Wilaya</label><input id="editOrderWilaya" value="${esc(
+              delivery.wilaya
+            )}" required maxlength="60"></div>
+            <div class="field"><label for="editOrderCommune">Commune</label><input id="editOrderCommune" value="${esc(
+              delivery.commune
+            )}" required maxlength="80"></div>
+            <div class="field"><label for="editOrderType">Type de livraison</label><select id="editOrderType">
+              <option value="domicile" ${
+                delivery.isStopdesk ? '' : 'selected'
+              }>À domicile</option>
+              <option value="bureau" ${
+                delivery.isStopdesk ? 'selected' : ''
+              }>Bureau / Stop Desk</option>
+            </select></div>
+            <div class="field full"><label for="editOrderDetail" id="editOrderDetailLabel">${
+              delivery.isStopdesk
+                ? 'Nom du bureau / agence'
+                : 'Adresse complète'
+            }</label><input id="editOrderDetail" value="${esc(
+              detail
+            )}" required maxlength="300" placeholder="${
+              delivery.isStopdesk
+                ? 'Ex. Agence de Birtouta [Guepex]'
+                : 'Rue, quartier, repère…'
+            }"><input type="hidden" id="editOrderCode" value="${esc(
+              delivery.code
+            )}"></div>
+          </div>
+        </div>
+
+        <div class="form-section">
+          <div class="form-section-head"><div><h3>Articles</h3><p>Variantes et quantités. Le stock sera ajusté automatiquement.</p></div><button type="button" class="btn btn-outline btn-sm" data-action="add-order-item"><svg class="icon sm"><use href="#a-plus"></use></svg> Ajouter</button></div>
+          <div id="orderEditItems" class="order-edit-items"></div>
+        </div>
+
+        <div class="form-section">
+          <div class="form-section-head"><div><h3>Montants</h3><p>Prix unitaire, frais de livraison et total encaissé.</p></div></div>
+          <div class="form-grid">
+            <div class="field"><label for="editOrderUnitPrice">Prix unitaire (DZD)</label><input id="editOrderUnitPrice" type="number" min="0" step="0.01" value="${esc(
+              unitPrice
+            )}"></div>
+            <div class="field"><label for="editOrderDeliveryFee">Frais de livraison (DZD)</label><input id="editOrderDeliveryFee" type="number" min="0" step="0.01" value="${esc(
+              deliveryFee
+            )}"></div>
+            <div class="field"><label for="editOrderTotal">Total encaissé (DZD)</label><input id="editOrderTotal" type="number" min="0" step="0.01" value="${esc(
+              total
+            )}"></div>
+            <div class="field full">
+              <label class="order-edit-force"><input type="checkbox" id="editOrderForceTotal" ${
+                forceTotal ? 'checked' : ''
+              }> Forcer manuellement le total</label>
+              <div class="order-edit-recalc"><button type="button" class="btn btn-outline btn-sm" data-action="recalc-order-total">Recalculer le total</button><span class="hint">Total calculé : <strong id="editOrderComputedTotal">${money(
+                computed,
+                order.currency
+              )}</strong></span></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn btn-outline" data-action="close-modal">Annuler</button>
+          <button type="button" class="btn btn-outline" data-action="open-order" data-row="${
+            order.row
+          }">Retour au détail</button>
+          <button type="submit" class="btn btn-gold">Enregistrer les modifications</button>
+        </div>
+      </form>`,
+      true
+    );
+    renderOrderEditItems();
+    updateOrderEditTotal();
+  }
+
+  function renderOrderEditItems() {
+    const holder = $('#orderEditItems');
+    if (!holder) return;
+    const variantNames = (product().variants || [])
+      .map((variant) => variant.name)
+      .filter(Boolean);
+    const names = [
+      ...new Set([
+        ...variantNames,
+        ...orderEditItems.map((item) => item.variant).filter(Boolean),
+      ]),
+    ];
+    if (!names.length) names.push('Articles');
+    holder.innerHTML = orderEditItems
+      .map(
+        (item, index) => `<div class="order-edit-item-row" data-edit-item>
+          <select data-edit-variant aria-label="Variante ${index + 1}">
+            ${names
+              .map(
+                (name) =>
+                  `<option value="${esc(name)}" ${
+                    name === item.variant ? 'selected' : ''
+                  }>${esc(name)}</option>`
+              )
+              .join('')}
+          </select>
+          <input type="number" min="1" step="1" data-edit-qty value="${Math.max(
+            1,
+            Number(item.quantity) || 1
+          )}" aria-label="Quantité ${index + 1}">
+          <button type="button" class="row-btn danger" data-action="remove-order-item" data-index="${
+            index
+          }" title="Supprimer l’article"><svg class="icon"><use href="#a-trash"></use></svg></button>
+        </div>`
+      )
+      .join('');
+  }
+
+  function readOrderEditItems() {
+    return $$('[data-edit-item]')
+      .map((row) => {
+        const select = row.querySelector('[data-edit-variant]');
+        const qty = row.querySelector('[data-edit-qty]');
+        return {
+          variant: select ? select.value : '',
+          quantity: Math.max(
+            1,
+            Math.round(Number(qty && qty.value) || 1)
+          ),
+        };
+      })
+      .filter((item) => item.variant);
+  }
+
+  function updateOrderEditTotal() {
+    const totalInput = $('#editOrderTotal');
+    const forceInput = $('#editOrderForceTotal');
+    const computedLabel = $('#editOrderComputedTotal');
+    if (!totalInput || !forceInput || !computedLabel) return;
+    const items = readOrderEditItems();
+    const quantity = items.reduce(
+      (sum, item) => sum + (Number(item.quantity) || 0),
+      0
+    );
+    const unitPrice = Number($('#editOrderUnitPrice')?.value) || 0;
+    const deliveryFee = Number($('#editOrderDeliveryFee')?.value) || 0;
+    const computed =
+      Math.round((unitPrice * quantity + deliveryFee) * 100) / 100;
+    computedLabel.textContent = money(computed, settings().currency || 'DZD');
+    if (!forceInput.checked) {
+      totalInput.value = computed;
+    }
+  }
+
+  async function saveOrderEdits(form) {
+    const row = form.dataset.row;
+    const items = readOrderEditItems();
+    if (!items.length) {
+      toast('Ajoutez au moins un article.', 'error');
+      return;
+    }
+    const name = $('#editOrderName').value.trim();
+    const phone = $('#editOrderPhone').value.trim();
+    const wilaya = $('#editOrderWilaya').value.trim();
+    const commune = $('#editOrderCommune').value.trim();
+    const type = $('#editOrderType').value;
+    const detail = $('#editOrderDetail').value.trim();
+    const code = $('#editOrderCode').value.trim();
+    const address = buildOrderAddress({
+      code,
+      wilaya,
+      commune,
+      type,
+      detail,
+    });
+    if (!name || !phone) {
+      toast('Le nom et le téléphone sont obligatoires.', 'error');
+      return;
+    }
+    if (!wilaya || !commune) {
+      toast('La wilaya et la commune sont obligatoires.', 'error');
+      return;
+    }
+    if (!detail) {
+      toast(
+        type === 'bureau'
+          ? 'Indiquez le nom du bureau / de l’agence.'
+          : 'Indiquez l’adresse de livraison.',
+        'error'
+      );
+      return;
+    }
+    const unitPrice = Number($('#editOrderUnitPrice').value) || 0;
+    const deliveryFee = Number($('#editOrderDeliveryFee').value) || 0;
+    const forceTotal = $('#editOrderForceTotal').checked;
+    const quantity = items.reduce(
+      (sum, item) => sum + (Number(item.quantity) || 0),
+      0
+    );
+    const total = forceTotal
+      ? Number($('#editOrderTotal').value) || 0
+      : Math.round((unitPrice * quantity + deliveryFee) * 100) / 100;
+
+    try {
+      const body = {
+        name,
+        phone,
+        address,
+        price: total,
+        unitPrice,
+        deliveryFee,
+        totalOverride: forceTotal,
+      };
+      if (orderEditItemsDirty) {
+        body.items = items;
+        body.products = serializeItems(items);
+      }
+      const result = await api('/admin/orders/' + row, {
+        method: 'PUT',
+        body,
+      });
+      if (result.warnings && result.warnings.length) {
+        toast(result.warnings.join(' '), 'error');
+      } else {
+        toast('Commande mise à jour ✓');
+      }
+      closeModal();
+      await loadData(true);
+    } catch (error) {
+      toast(error.message, 'error');
+    }
+  }
+
+  async function changeOrderStatus(row, status, select) {
+    const order = findOrder(row);
+    if (!order) return;
+    const previous = order.status;
+    if (previous === status) return;
+    if (select) {
+      select.disabled = true;
+      select.classList.add('saving');
+    }
+    try {
+      const result = await api('/admin/orders/' + row, {
+        method: 'PUT',
+        body: { status },
+      });
+      if (result.warnings && result.warnings.length) {
+        toast(result.warnings.join(' '), 'error');
+      } else {
+        toast('Statut mis à jour ✓');
+      }
+      await loadData(true);
+    } catch (error) {
+      toast(error.message, 'error');
+      if (select) {
+        select.value = previous;
+      }
+    } finally {
+      if (select && select.isConnected) {
+        select.disabled = false;
+        select.classList.remove('saving');
+      }
+    }
   }
 
   /* ------------------------------------------------------------------ */
@@ -2156,6 +2581,42 @@
       openOrderDetail(target.dataset.row);
       return;
     }
+    if (action === 'edit-order') {
+      openOrderEditor(target.dataset.row);
+      return;
+    }
+    if (action === 'add-order-item') {
+      orderEditItems = readOrderEditItems();
+      const fallback =
+        (product().variants || []).find((variant) => variant.name)?.name ||
+        orderEditItems[0]?.variant ||
+        'Articles';
+      orderEditItems.push({ variant: fallback, quantity: 1 });
+      orderEditItemsDirty = true;
+      renderOrderEditItems();
+      updateOrderEditTotal();
+      return;
+    }
+    if (action === 'remove-order-item') {
+      orderEditItems = readOrderEditItems();
+      orderEditItems.splice(Number(target.dataset.index), 1);
+      if (!orderEditItems.length) {
+        const fallback =
+          (product().variants || []).find((variant) => variant.name)?.name ||
+          'Articles';
+        orderEditItems.push({ variant: fallback, quantity: 1 });
+      }
+      orderEditItemsDirty = true;
+      renderOrderEditItems();
+      updateOrderEditTotal();
+      return;
+    }
+    if (action === 'recalc-order-total') {
+      const force = $('#editOrderForceTotal');
+      if (force) force.checked = false;
+      updateOrderEditTotal();
+      return;
+    }
     if (action === 'copy') {
       await copyValue(target.dataset.copy);
       return;
@@ -2245,6 +2706,54 @@
     }
   });
 
+  document.addEventListener('change', async (event) => {
+    const statusSelect = event.target.closest('[data-order-status-select]');
+    if (statusSelect) {
+      await changeOrderStatus(
+        statusSelect.dataset.row,
+        statusSelect.value,
+        statusSelect
+      );
+      return;
+    }
+    if (event.target.closest('#orderEditItems')) {
+      orderEditItemsDirty = true;
+      updateOrderEditTotal();
+      return;
+    }
+    if (event.target.id === 'editOrderType') {
+      const isBureau = event.target.value === 'bureau';
+      const label = $('#editOrderDetailLabel');
+      const detail = $('#editOrderDetail');
+      if (label) {
+        label.textContent = isBureau
+          ? 'Nom du bureau / agence'
+          : 'Adresse complète';
+      }
+      if (detail) {
+        detail.placeholder = isBureau
+          ? 'Ex. Agence de Birtouta [Guepex]'
+          : 'Rue, quartier, repère…';
+      }
+      return;
+    }
+    if (event.target.id === 'editOrderForceTotal' && !event.target.checked) {
+      updateOrderEditTotal();
+    }
+  });
+
+  document.addEventListener('input', (event) => {
+    if (!event.target.closest('#orderEditForm')) return;
+    if (event.target.closest('#orderEditItems')) {
+      orderEditItemsDirty = true;
+    }
+    if (event.target.id === 'editOrderTotal') {
+      const force = $('#editOrderForceTotal');
+      if (force) force.checked = true;
+    }
+    updateOrderEditTotal();
+  });
+
   document.addEventListener('submit', async (event) => {
     const form = event.target;
     if (form.id === 'loginForm') {
@@ -2259,6 +2768,7 @@
         'settingsForm',
         'passwordForm',
         'stockForm',
+        'orderEditForm',
       ].includes(form.id)
     ) {
       event.preventDefault();
@@ -2297,6 +2807,10 @@
     }
     if (form.id === 'stockForm') {
       await saveStock();
+      return;
+    }
+    if (form.id === 'orderEditForm') {
+      await saveOrderEdits(form);
     }
   });
 
