@@ -19,14 +19,17 @@
   const STATUSES = [
     'nouvelle',
     'en préparation',
-    'confirmée',
     'expédiée',
     'livrée',
+    'retournée',
     'annulée',
   ];
+  const TERMINAL_STATUSES = ['retournée', 'annulée'];
   const PERIODS = {
     today: "Aujourd'hui",
-    '7d': '7 derniers jours',
+    yesterday: 'Hier',
+    dayBefore: 'Avant-hier',
+    week: 'Cette semaine',
     '30d': '30 derniers jours',
     all: 'Tout / Depuis le début',
     custom: 'Période personnalisée',
@@ -41,6 +44,7 @@
     data: null,
     section: 'dashboard',
     period: '30d',
+    chartMode: '7d',
     customFrom: '',
     customTo: '',
     orderStatus: 'all',
@@ -149,6 +153,10 @@
       .toLowerCase();
   }
 
+  function isTerminalStatus(status) {
+    return TERMINAL_STATUSES.includes(status);
+  }
+
   function statusBadge(status) {
     const value = STATUSES.includes(status) ? status : 'nouvelle';
     return `<span class="status-badge ${statusSlug(value)}">${esc(value)}</span>`;
@@ -182,10 +190,34 @@
       .map((item) => ({
         variant: String(item.variant || '').trim(),
         quantity: Math.max(1, Math.round(Number(item.quantity) || 1)),
+        custom: Boolean(item.custom),
+        price: Number(item.price) || 0,
       }))
       .filter((item) => item.variant)
-      .map((item) => `(${item.variant})*${item.quantity}`)
+      .map((item) =>
+        item.custom
+          ? `(custom||${item.variant.replace(/\|\|/g, '|').replace(/[()]/g, '')}||${item.price})*${item.quantity}`
+          : `(${item.variant})*${item.quantity}`
+      )
       .join(', ');
+  }
+
+  function itemUnitPrice(item, variantUnitPrice) {
+    return item && item.custom
+      ? Number(item.price) || 0
+      : Number(variantUnitPrice) || 0;
+  }
+
+  function itemsSubtotal(items, variantUnitPrice) {
+    return Math.round(
+      (items || []).reduce(
+        (sum, item) =>
+          sum +
+          itemUnitPrice(item, variantUnitPrice) *
+            (Number(item.quantity) || 0),
+        0
+      ) * 100
+    ) / 100;
   }
 
   function buildOrderAddress({ code, wilaya, commune, type, detail }) {
@@ -529,9 +561,24 @@
           (admin.customTo ? shortDate(admin.customTo) : '…'),
       };
     }
+    if (admin.period === 'yesterday' || admin.period === 'dayBefore') {
+      const offset = admin.period === 'yesterday' ? 1 : 2;
+      const day = new Date(now);
+      day.setDate(day.getDate() - offset);
+      day.setHours(0, 0, 0, 0);
+      const dayEnd = new Date(day);
+      dayEnd.setHours(23, 59, 59, 999);
+      return { from: day, to: dayEnd, label: PERIODS[admin.period] };
+    }
+    if (admin.period === 'week') {
+      // Semaine stricte du dimanche 00:00 jusqu'à aujourd'hui (ou samedi).
+      const start = new Date(now);
+      start.setDate(start.getDate() - start.getDay());
+      start.setHours(0, 0, 0, 0);
+      return { from: start, to: end, label: PERIODS.week };
+    }
     const start = new Date(now);
     if (admin.period === 'today') start.setHours(0, 0, 0, 0);
-    else if (admin.period === '7d') start.setDate(start.getDate() - 6), start.setHours(0, 0, 0, 0);
     else start.setDate(start.getDate() - 29), start.setHours(0, 0, 0, 0);
     return { from: start, to: end, label: PERIODS[admin.period] };
   }
@@ -551,7 +598,7 @@
 
   function stats() {
     const list = periodOrders();
-    const active = list.filter((order) => order.status !== 'annulée');
+    const active = list.filter((order) => !isTerminalStatus(order.status));
     const revenue = active.reduce((sum, order) => sum + (Number(order.total) || 0), 0);
     const average = active.length ? revenue / active.length : 0;
     const delivered = active.filter((order) => order.status === 'livrée');
@@ -744,11 +791,29 @@
       <div class="dash-grid">
         <div class="dash-stack">
           <section class="panel">
-            <div class="panel-head">
-              <div><h3>7 derniers jours</h3><div class="panel-sub">Chiffre d’affaires quotidien</div></div>
-              <button class="panel-link" data-action="section" data-section="orders">Tout voir</button>
+            <div class="panel-head chart-panel-head">
+              <div><h3>Chiffre d’affaires</h3><div class="panel-sub">${
+                admin.chartMode === 'year'
+                  ? 'Cette année, mois par mois'
+                  : '7 derniers jours, jour par jour'
+              }</div></div>
+              <div class="panel-head-actions">
+                <div class="chart-switch" role="tablist" aria-label="Vue du graphique">
+                  <button type="button" class="${
+                    admin.chartMode === '7d' ? 'active' : ''
+                  }" data-action="chart-mode" data-mode="7d" role="tab" aria-selected="${
+                    admin.chartMode === '7d'
+                  }">7 derniers jours</button>
+                  <button type="button" class="${
+                    admin.chartMode === 'year' ? 'active' : ''
+                  }" data-action="chart-mode" data-mode="year" role="tab" aria-selected="${
+                    admin.chartMode === 'year'
+                  }">Cette année</button>
+                </div>
+                <button class="panel-link" data-action="section" data-section="orders">Tout voir</button>
+              </div>
             </div>
-            <div class="panel-body">${chartHtml()}</div>
+            <div class="panel-body">${chartHtml(admin.chartMode)}</div>
           </section>
 
           <section class="panel">
@@ -844,7 +909,9 @@
     }
   }
 
-  function chartHtml() {
+  function chartHtml(mode) {
+    if (mode === 'year') return yearChartHtml();
+
     const days = [];
     const now = new Date();
     for (let index = 6; index >= 0; index -= 1) {
@@ -859,7 +926,7 @@
       });
     }
     orders().forEach((order) => {
-      if (!order.date || order.status === 'annulée') return;
+      if (!order.date || isTerminalStatus(order.status)) return;
       const orderDate = new Date(order.date);
       if (Number.isNaN(orderDate.getTime())) return;
       const key = localDayKey(orderDate);
@@ -881,6 +948,57 @@
         </div>`
       )
       .join('')}</div>`;
+  }
+
+  function yearChartHtml() {
+    const year = new Date().getFullYear();
+    const labels = [
+      'Jan',
+      'Fév',
+      'Mar',
+      'Avr',
+      'Mai',
+      'Juin',
+      'Juil',
+      'Août',
+      'Sep',
+      'Oct',
+      'Nov',
+      'Déc',
+    ];
+    const months = labels.map((label) => ({
+      label,
+      value: 0,
+      count: 0,
+    }));
+    orders().forEach((order) => {
+      if (!order.date || isTerminalStatus(order.status)) return;
+      const orderDate = new Date(order.date);
+      if (
+        Number.isNaN(orderDate.getTime()) ||
+        orderDate.getFullYear() !== year
+      ) {
+        return;
+      }
+      const month = months[orderDate.getMonth()];
+      if (!month) return;
+      month.value += Number(order.total) || 0;
+      month.count += 1;
+    });
+    const max = Math.max(...months.map((month) => month.value), 1);
+    return `<div class="chart-scroll"><div class="chart-bars chart-year">${months
+      .map(
+        (month) => `<div class="chart-col">
+          <strong>${month.value ? Math.round(month.value).toLocaleString('fr-FR') : ''}</strong>
+          <div class="chart-bar-wrap"><div class="chart-bar" style="height:${
+            month.value
+              ? Math.max(6, Math.round((month.value / max) * 100))
+              : 3
+          }%"></div></div>
+          <small>${esc(month.label)}</small>
+        </div>`
+      )
+      .join('')}</div></div>`;
   }
 
   function recentOrdersTable(list) {
@@ -1084,7 +1202,11 @@
             (item) =>
               `<span class="order-item-line">${esc(
                 `${item.quantity}× ${item.variant}`
-              )}</span>`
+              )}${
+                item.custom
+                  ? ' <em class="order-item-custom-tag">perso</em>'
+                  : ''
+              }</span>`
           )
           .join('')
       : '<span class="table-muted">—</span>';
@@ -1178,9 +1300,8 @@
     );
     const unitPrice = Number(order.unitPrice) || 0;
     const deliveryFee = Number(order.deliveryFee) || 0;
-    const subtotal = unitPrice
-      ? Math.round(unitPrice * totalQty * 100) / 100
-      : order.total;
+    const variantUnitPrice = unitPrice || Number(product().price) || 0;
+    const subtotal = itemsSubtotal(items, variantUnitPrice);
 
     openModal(`
       <div class="modal-head">
@@ -1197,19 +1318,28 @@
                   const variant = (product().variants || []).find(
                     (entry) => entry.name === item.variant
                   );
-                  return `<div class="order-item">
-                    <img src="${esc(
-                      (variant && variant.img) ||
-                        'https://ik.imagekit.io/evastouch/IMG_7212.PNG'
-                    )}" alt="">
+                  const custom = Boolean(item.custom);
+                  const linePrice =
+                    itemUnitPrice(item, variantUnitPrice) *
+                    (Number(item.quantity) || 0);
+                  return `<div class="order-item ${
+                    custom ? 'order-item-custom' : ''
+                  }">
+                    ${
+                      custom
+                        ? `<span class="order-item-custom-icon"><svg class="icon"><use href="#a-star"></use></svg></span>`
+                        : `<img src="${esc(
+                            (variant && variant.img) ||
+                              'https://ik.imagekit.io/evastouch/IMG_7212.PNG'
+                          )}" alt="">`
+                    }
                     <div class="order-item-info"><strong>${esc(
-                      variant ? product().name : item.variant
-                    )}</strong><small>${esc(item.variant)} · quantité ${
-                      item.quantity
-                    }</small></div>
+                      custom ? item.variant : variant ? product().name : item.variant
+                    )}</strong><small>${
+                      custom ? 'Article personnalisé' : esc(item.variant)
+                    } · quantité ${item.quantity}</small></div>
                     <div class="order-item-price">${money(
-                      (unitPrice || Number(product().price) || 0) *
-                        item.quantity,
+                      linePrice,
                       order.currency
                     )}</div>
                   </div>`;
@@ -1264,7 +1394,7 @@
                   order.row
                 }">Mettre à jour</button>
               </div>
-              <p class="hint" style="margin-top:8px">Une nouvelle commande arrive en « nouvelle » : passez-la manuellement en « en préparation ». Ensuite Yalidine met à jour « expédiée », « livrée » ou le retour automatiquement. Une annulation manuelle reste prioritaire. Une annulation remet les articles en stock ; réactiver une commande annulée redécrémente le stock.</p>
+              <p class="hint" style="margin-top:8px">Une nouvelle commande arrive en « nouvelle » : passez-la manuellement en « en préparation ». Ensuite Yalidine met à jour « expédiée », « livrée » ou « retournée » automatiquement. Un retour ou une annulation manuelle reste prioritaire : les articles sont remis en stock et le total passe à 0 DZD. Réactiver la commande redécrémente le stock et restaure le total.</p>
             </div>
 
             <div class="detail-section">
@@ -1375,24 +1505,19 @@
     orderEditItems = items;
     orderEditItemsDirty = false;
 
-    const totalQty = items.reduce(
-      (sum, item) => sum + (Number(item.quantity) || 0),
-      0
-    );
     const productPrice = Number(product().price) || 0;
-    const unitPrice =
-      Number(order.unitPrice) ||
-      (totalQty ? order.total / totalQty : productPrice);
+    const unitPrice = Number(order.unitPrice) || productPrice;
+    const itemsTotal = itemsSubtotal(items, unitPrice);
     const derivedFee = Math.max(
       0,
-      Math.round((order.total - unitPrice * totalQty) * 100) / 100
+      Math.round((order.total - itemsTotal) * 100) / 100
     );
     const deliveryFee = Number(order.deliveryFee) || derivedFee;
-    const computed = Math.round((unitPrice * totalQty + deliveryFee) * 100) / 100;
+    const computed = Math.round((itemsTotal + deliveryFee) * 100) / 100;
     const forceTotal =
       order.totalOverride === true || Math.abs(computed - order.total) > 0.01;
     const total = forceTotal ? order.total : computed;
-    const detail = delivery.isStopdesk ? delivery.deskName : delivery.detail;
+    const detail = delivery.isStopdesk ? '' : delivery.detail;
 
     openModal(
       `<div class="modal-head">
@@ -1409,12 +1534,18 @@
             <div class="field"><label for="editOrderPhone">Téléphone</label><input id="editOrderPhone" value="${esc(
               order.phone
             )}" required maxlength="30"></div>
-            <div class="field"><label for="editOrderWilaya">Wilaya</label><input id="editOrderWilaya" value="${esc(
-              delivery.wilaya
-            )}" required maxlength="60"></div>
-            <div class="field"><label for="editOrderCommune">Commune</label><input id="editOrderCommune" value="${esc(
-              delivery.commune
-            )}" required maxlength="80"></div>
+            <div class="field"><label for="editOrderWilaya">Wilaya</label><select id="editOrderWilaya" required>
+              <option value="${esc(delivery.code || '')}" data-code="${esc(
+                delivery.code
+              )}" data-name="${esc(delivery.wilaya)}" selected>${esc(
+                delivery.wilaya || 'Chargement…'
+              )}</option>
+            </select></div>
+            <div class="field"><label for="editOrderCommune">Commune</label><select id="editOrderCommune" required>
+              <option value="" data-name="${esc(delivery.commune)}" selected>${esc(
+                delivery.commune || 'Chargement…'
+              )}</option>
+            </select></div>
             <div class="field"><label for="editOrderType">Type de livraison</label><select id="editOrderType">
               <option value="domicile" ${
                 delivery.isStopdesk ? '' : 'selected'
@@ -1423,24 +1554,36 @@
                 delivery.isStopdesk ? 'selected' : ''
               }>Bureau / Stop Desk</option>
             </select></div>
-            <div class="field full"><label for="editOrderDetail" id="editOrderDetailLabel">${
+            <div class="field full"><label for="${
+              delivery.isStopdesk ? 'editOrderDesk' : 'editOrderDetail'
+            }" id="editOrderDetailLabel">${
               delivery.isStopdesk
-                ? 'Nom du bureau / agence'
+                ? 'Bureau / agence'
                 : 'Adresse complète'
             }</label><input id="editOrderDetail" value="${esc(
               detail
-            )}" required maxlength="300" placeholder="${
-              delivery.isStopdesk
-                ? 'Ex. Agence de Birtouta [Guepex]'
-                : 'Rue, quartier, repère…'
-            }"><input type="hidden" id="editOrderCode" value="${esc(
+            )}" maxlength="300" placeholder="Rue, quartier, repère…" ${
+              delivery.isStopdesk ? 'hidden' : ''
+            }><select id="editOrderDesk" ${
+              delivery.isStopdesk ? '' : 'hidden'
+            }><option value="" data-name="${esc(
+              delivery.deskName
+            )}" selected>${esc(delivery.deskName || 'Chargement…')}</option></select><input type="hidden" id="editOrderCode" value="${esc(
               delivery.code
             )}"></div>
           </div>
         </div>
 
         <div class="form-section">
-          <div class="form-section-head"><div><h3>Articles</h3><p>Variantes et quantités. Le stock sera ajusté automatiquement.</p></div><button type="button" class="btn btn-outline btn-sm" data-action="add-order-item"><svg class="icon sm"><use href="#a-plus"></use></svg> Ajouter</button></div>
+          <div class="form-section-head"><div><h3>Articles</h3><p>Variantes et quantités. Le stock sera ajusté automatiquement, sauf pour les articles personnalisés.</p></div>
+            <div class="order-add-wrap">
+              <button type="button" class="btn btn-outline btn-sm" data-action="toggle-order-add"><svg class="icon sm"><use href="#a-plus"></use></svg> Ajouter</button>
+              <div class="order-add-menu" id="orderAddMenu" hidden>
+                <button type="button" data-action="add-order-item">Variante existante</button>
+                <button type="button" data-action="add-custom-item">Article personnalisé</button>
+              </div>
+            </div>
+          </div>
           <div id="orderEditItems" class="order-edit-items"></div>
         </div>
 
@@ -1480,6 +1623,7 @@
     );
     renderOrderEditItems();
     updateOrderEditTotal();
+    initOrderEditLocation(delivery);
   }
 
   function renderOrderEditItems() {
@@ -1491,13 +1635,31 @@
     const names = [
       ...new Set([
         ...variantNames,
-        ...orderEditItems.map((item) => item.variant).filter(Boolean),
+        ...orderEditItems
+          .filter((item) => !item.custom)
+          .map((item) => item.variant)
+          .filter(Boolean),
       ]),
     ];
     if (!names.length) names.push('Articles');
     holder.innerHTML = orderEditItems
-      .map(
-        (item, index) => `<div class="order-edit-item-row" data-edit-item>
+      .map((item, index) => {
+        if (item.custom) {
+          return `<div class="order-edit-item-row order-edit-item-row-custom" data-edit-item data-custom="1">
+            <input type="text" data-edit-custom-name value="${esc(
+              item.variant
+            )}" placeholder="Nom de l’article personnalisé" aria-label="Nom de l’article personnalisé ${index + 1}" maxlength="120">
+            <input type="number" min="0" step="0.01" data-edit-custom-price value="${Number(
+              item.price
+            ) || 0}" placeholder="Prix" aria-label="Prix unitaire de l’article personnalisé ${index + 1}">
+            <input type="number" min="1" step="1" data-edit-qty value="${Math.max(
+              1,
+              Number(item.quantity) || 1
+            )}" aria-label="Quantité ${index + 1}">
+            <button type="button" class="row-btn danger" data-action="remove-order-item" data-index="${index}" title="Supprimer l’article"><svg class="icon"><use href="#a-trash"></use></svg></button>
+          </div>`;
+        }
+        return `<div class="order-edit-item-row" data-edit-item>
           <select data-edit-variant aria-label="Variante ${index + 1}">
             ${names
               .map(
@@ -1512,28 +1674,37 @@
             1,
             Number(item.quantity) || 1
           )}" aria-label="Quantité ${index + 1}">
-          <button type="button" class="row-btn danger" data-action="remove-order-item" data-index="${
-            index
-          }" title="Supprimer l’article"><svg class="icon"><use href="#a-trash"></use></svg></button>
-        </div>`
-      )
+          <button type="button" class="row-btn danger" data-action="remove-order-item" data-index="${index}" title="Supprimer l’article"><svg class="icon"><use href="#a-trash"></use></svg></button>
+        </div>`;
+      })
       .join('');
   }
 
   function readOrderEditItems() {
     return $$('[data-edit-item]')
       .map((row) => {
-        const select = row.querySelector('[data-edit-variant]');
         const qty = row.querySelector('[data-edit-qty]');
+        const quantity = Math.max(
+          1,
+          Math.round(Number(qty && qty.value) || 1)
+        );
+        if (row.dataset.custom === '1') {
+          const name = row.querySelector('[data-edit-custom-name]');
+          const price = row.querySelector('[data-edit-custom-price]');
+          return {
+            variant: name ? name.value.trim() : '',
+            quantity,
+            custom: true,
+            price: Number(price && price.value) || 0,
+          };
+        }
+        const select = row.querySelector('[data-edit-variant]');
         return {
           variant: select ? select.value : '',
-          quantity: Math.max(
-            1,
-            Math.round(Number(qty && qty.value) || 1)
-          ),
+          quantity,
         };
       })
-      .filter((item) => item.variant);
+      .filter((item) => item.custom || item.variant);
   }
 
   function updateOrderEditTotal() {
@@ -1542,18 +1713,212 @@
     const computedLabel = $('#editOrderComputedTotal');
     if (!totalInput || !forceInput || !computedLabel) return;
     const items = readOrderEditItems();
-    const quantity = items.reduce(
-      (sum, item) => sum + (Number(item.quantity) || 0),
-      0
-    );
     const unitPrice = Number($('#editOrderUnitPrice')?.value) || 0;
     const deliveryFee = Number($('#editOrderDeliveryFee')?.value) || 0;
     const computed =
-      Math.round((unitPrice * quantity + deliveryFee) * 100) / 100;
+      Math.round((itemsSubtotal(items, unitPrice) + deliveryFee) * 100) / 100;
     computedLabel.textContent = money(computed, settings().currency || 'DZD');
     if (!forceInput.checked) {
       totalInput.value = computed;
     }
+  }
+
+  const locationCache = {
+    wilayas: null,
+    communes: new Map(),
+    centers: new Map(),
+  };
+
+  async function publicApi(path) {
+    const response = await fetch(API + path, { cache: 'no-store' });
+    const text = await response.text();
+    let data = {};
+    try {
+      data = text ? JSON.parse(text) : {};
+    } catch {
+      data = {};
+    }
+    if (!response.ok || data.success === false) {
+      throw new Error(
+        data.error ||
+          data.message ||
+          `Erreur ${response.status} (${response.statusText}).`
+      );
+    }
+    return data.data || [];
+  }
+
+  function setSelectOptions(select, entries, selectedName, selectedCode, placeholder) {
+    if (!select) return null;
+    const list = entries.slice();
+    const match = list.findIndex(
+      (entry) =>
+        (selectedCode && String(entry.code || '') === String(selectedCode)) ||
+        (selectedName && norm(entry.name) === norm(selectedName))
+    );
+    let selected = match >= 0 ? list[match] : null;
+    if (!selected && selectedName) {
+      selected = {
+        value: selectedCode || selectedName,
+        name: selectedName,
+        code: selectedCode || '',
+        label: selectedName,
+      };
+      list.unshift(selected);
+    }
+    const placeholderOption =
+      !selected && placeholder
+        ? `<option value="" selected disabled>${esc(placeholder)}</option>`
+        : '';
+    select.innerHTML =
+      placeholderOption +
+      (list.length
+        ? list
+            .map(
+              (entry) =>
+                `<option value="${esc(entry.value)}" data-name="${esc(
+                  entry.name
+                )}" data-code="${esc(entry.code || '')}" ${
+                  selected && entry === selected ? 'selected' : ''
+                }>${esc(entry.label || entry.name)}</option>`
+            )
+            .join('')
+        : placeholder
+        ? ''
+        : '<option value="">Aucun résultat</option>');
+    if (selected) select.value = String(selected.value);
+    return selected;
+  }
+
+  async function loadOrderEditWilayas(delivery) {
+    const select = $('#editOrderWilaya');
+    if (!select) return null;
+    try {
+      if (!locationCache.wilayas) {
+        locationCache.wilayas = await publicApi('/wilayas');
+      }
+      const entries = locationCache.wilayas.map((wilaya) => ({
+        value: wilaya.id,
+        name: wilaya.name,
+        code: wilaya.id,
+        label: `${wilaya.id} - ${wilaya.name}`,
+      }));
+      return setSelectOptions(
+        select,
+        entries,
+        delivery.wilaya,
+        delivery.code,
+        'Sélectionnez une wilaya'
+      );
+    } catch (error) {
+      toast(`Wilayas indisponibles : ${error.message}`, 'error');
+      return null;
+    }
+  }
+
+  async function loadOrderEditCommunes(wilayaId, selectedName) {
+    const select = $('#editOrderCommune');
+    if (!select) return;
+    if (!wilayaId) {
+      select.innerHTML = '<option value="">Sélectionnez une wilaya</option>';
+      return;
+    }
+    select.innerHTML = '<option value="">Chargement…</option>';
+    try {
+      const key = String(wilayaId);
+      if (!locationCache.communes.has(key)) {
+        locationCache.communes.set(
+          key,
+          await publicApi('/communes?wilaya_id=' + encodeURIComponent(key))
+        );
+      }
+      const entries = locationCache.communes.get(key).map((commune) => ({
+        value: commune.id,
+        name: commune.name,
+        code: commune.id,
+      }));
+      setSelectOptions(
+        select,
+        entries,
+        selectedName,
+        '',
+        'Sélectionnez une commune'
+      );
+    } catch (error) {
+      select.innerHTML = '<option value="">Commune indisponible</option>';
+      toast(`Communes indisponibles : ${error.message}`, 'error');
+    }
+  }
+
+  async function loadOrderEditCenters(communeId, selectedName) {
+    const select = $('#editOrderDesk');
+    if (!select) return;
+    if (!communeId) {
+      select.innerHTML = '<option value="">Sélectionnez une commune</option>';
+      return;
+    }
+    select.innerHTML = '<option value="">Chargement…</option>';
+    try {
+      const key = String(communeId);
+      if (!locationCache.centers.has(key)) {
+        locationCache.centers.set(
+          key,
+          await publicApi('/centers?commune_id=' + encodeURIComponent(key))
+        );
+      }
+      const entries = locationCache.centers.get(key).map((center) => ({
+        value: center.center_id,
+        name: center.name,
+        code: center.center_id,
+      }));
+      if (!entries.length) {
+        select.innerHTML =
+          '<option value="">Aucun bureau disponible pour cette commune</option>';
+        return;
+      }
+      setSelectOptions(
+        select,
+        entries,
+        selectedName,
+        '',
+        'Sélectionnez un bureau / une agence'
+      );
+    } catch (error) {
+      select.innerHTML = '<option value="">Bureau indisponible</option>';
+      toast(`Bureaux indisponibles : ${error.message}`, 'error');
+    }
+  }
+
+  function updateOrderEditDeliveryFields() {
+    const isBureau = $('#editOrderType')?.value === 'bureau';
+    const label = $('#editOrderDetailLabel');
+    const detail = $('#editOrderDetail');
+    const desk = $('#editOrderDesk');
+    if (label) {
+      label.textContent = isBureau ? 'Bureau / agence' : 'Adresse complète';
+      label.setAttribute(
+        'for',
+        isBureau ? 'editOrderDesk' : 'editOrderDetail'
+      );
+    }
+    if (detail) detail.hidden = isBureau;
+    if (desk) desk.hidden = !isBureau;
+  }
+
+  async function initOrderEditLocation(delivery) {
+    const wilaya = await loadOrderEditWilayas(delivery);
+    const wilayaSelect = $('#editOrderWilaya');
+    if (!wilayaSelect) return;
+    const wilayaId =
+      (wilaya && wilaya.code) ||
+      wilayaSelect.selectedOptions[0]?.value ||
+      delivery.code ||
+      '';
+    await loadOrderEditCommunes(wilayaId, delivery.commune);
+    const communeSelect = $('#editOrderCommune');
+    const communeId = communeSelect?.selectedOptions[0]?.value || '';
+    await loadOrderEditCenters(communeId, delivery.deskName);
+    updateOrderEditDeliveryFields();
   }
 
   async function saveOrderEdits(form) {
@@ -1563,13 +1928,23 @@
       toast('Ajoutez au moins un article.', 'error');
       return;
     }
+    if (items.some((item) => item.custom && !item.variant)) {
+      toast('Renseignez le nom de chaque article personnalisé.', 'error');
+      return;
+    }
     const name = $('#editOrderName').value.trim();
     const phone = $('#editOrderPhone').value.trim();
-    const wilaya = $('#editOrderWilaya').value.trim();
-    const commune = $('#editOrderCommune').value.trim();
+    const wilayaOption = $('#editOrderWilaya').selectedOptions[0];
+    const communeOption = $('#editOrderCommune').selectedOptions[0];
+    const wilaya = (wilayaOption?.dataset.name || wilayaOption?.textContent || '').trim();
+    const commune = (communeOption?.dataset.name || communeOption?.textContent || '').trim();
     const type = $('#editOrderType').value;
-    const detail = $('#editOrderDetail').value.trim();
-    const code = $('#editOrderCode').value.trim();
+    const deskOption = $('#editOrderDesk').selectedOptions[0];
+    const detail =
+      type === 'bureau'
+        ? (deskOption?.dataset.name || deskOption?.textContent || '').trim()
+        : $('#editOrderDetail').value.trim();
+    const code = (wilayaOption?.dataset.code || $('#editOrderCode').value || '').trim();
     const address = buildOrderAddress({
       code,
       wilaya,
@@ -1588,7 +1963,7 @@
     if (!detail) {
       toast(
         type === 'bureau'
-          ? 'Indiquez le nom du bureau / de l’agence.'
+          ? 'Sélectionnez un bureau / une agence.'
           : 'Indiquez l’adresse de livraison.',
         'error'
       );
@@ -1597,13 +1972,9 @@
     const unitPrice = Number($('#editOrderUnitPrice').value) || 0;
     const deliveryFee = Number($('#editOrderDeliveryFee').value) || 0;
     const forceTotal = $('#editOrderForceTotal').checked;
-    const quantity = items.reduce(
-      (sum, item) => sum + (Number(item.quantity) || 0),
-      0
-    );
     const total = forceTotal
       ? Number($('#editOrderTotal').value) || 0
-      : Math.round((unitPrice * quantity + deliveryFee) * 100) / 100;
+      : Math.round((itemsSubtotal(items, unitPrice) + deliveryFee) * 100) / 100;
 
     try {
       const body = {
@@ -1640,6 +2011,13 @@
     if (!order) return;
     const previous = order.status;
     if (previous === status) return;
+    if (isTerminalStatus(status)) {
+      const ok = await confirmTerminalStatus(status);
+      if (!ok) {
+        if (select) select.value = previous;
+        return;
+      }
+    }
     if (select) {
       select.disabled = true;
       select.classList.add('saving');
@@ -2207,10 +2585,34 @@
     }
   }
 
+  function confirmTerminalStatus(status) {
+    const isReturn = status === 'retournée';
+    return confirmAction({
+      title: isReturn
+        ? 'Confirmer le retour de cette commande ?'
+        : 'Confirmer l’annulation de cette commande ?',
+      message: `${
+        isReturn ? 'La commande sera marquée comme retournée' : 'La commande sera annulée'
+      }. Les articles seront remis en stock et le total encaissé passera à 0 DZD.`,
+      danger: true,
+      ok: isReturn ? 'Confirmer le retour' : 'Confirmer l’annulation',
+    });
+  }
+
   async function saveOrderStatus(row) {
     const select = $('#orderStatusSelect');
     if (!select) return;
-    await updateOrder(row, { status: select.value });
+    const order = findOrder(row);
+    const status = select.value;
+    if (order && order.status === status) return;
+    if (isTerminalStatus(status)) {
+      const ok = await confirmTerminalStatus(status);
+      if (!ok) {
+        if (order) select.value = order.status;
+        return;
+      }
+    }
+    await updateOrder(row, { status });
   }
 
   async function updateOrder(row, payload) {
@@ -2585,16 +2987,47 @@
       openOrderEditor(target.dataset.row);
       return;
     }
+    if (action === 'chart-mode') {
+      admin.chartMode = target.dataset.mode === 'year' ? 'year' : '7d';
+      renderDashboard();
+      return;
+    }
+    if (action === 'toggle-order-add') {
+      const menu = $('#orderAddMenu');
+      if (menu) menu.hidden = !menu.hidden;
+      return;
+    }
     if (action === 'add-order-item') {
+      const menu = $('#orderAddMenu');
+      if (menu) menu.hidden = true;
       orderEditItems = readOrderEditItems();
       const fallback =
         (product().variants || []).find((variant) => variant.name)?.name ||
-        orderEditItems[0]?.variant ||
+        orderEditItems.find((item) => !item.custom)?.variant ||
         'Articles';
       orderEditItems.push({ variant: fallback, quantity: 1 });
       orderEditItemsDirty = true;
       renderOrderEditItems();
       updateOrderEditTotal();
+      return;
+    }
+    if (action === 'add-custom-item') {
+      const menu = $('#orderAddMenu');
+      if (menu) menu.hidden = true;
+      orderEditItems = readOrderEditItems();
+      orderEditItems.push({
+        variant: '',
+        quantity: 1,
+        custom: true,
+        price: 0,
+      });
+      orderEditItemsDirty = true;
+      renderOrderEditItems();
+      updateOrderEditTotal();
+      const rows = $$('[data-edit-item]');
+      rows[rows.length - 1]
+        ?.querySelector('[data-edit-custom-name]')
+        ?.focus();
       return;
     }
     if (action === 'remove-order-item') {
@@ -2706,6 +3139,13 @@
     }
   });
 
+  document.addEventListener('click', (event) => {
+    const menu = $('#orderAddMenu');
+    if (menu && !menu.hidden && !event.target.closest('.order-add-wrap')) {
+      menu.hidden = true;
+    }
+  });
+
   document.addEventListener('change', async (event) => {
     const statusSelect = event.target.closest('[data-order-status-select]');
     if (statusSelect) {
@@ -2722,19 +3162,24 @@
       return;
     }
     if (event.target.id === 'editOrderType') {
-      const isBureau = event.target.value === 'bureau';
-      const label = $('#editOrderDetailLabel');
-      const detail = $('#editOrderDetail');
-      if (label) {
-        label.textContent = isBureau
-          ? 'Nom du bureau / agence'
-          : 'Adresse complète';
+      updateOrderEditDeliveryFields();
+      if (event.target.value === 'bureau') {
+        const commune = $('#editOrderCommune')?.selectedOptions[0]?.value || '';
+        const deskName =
+          $('#editOrderDesk')?.selectedOptions[0]?.dataset.name || '';
+        loadOrderEditCenters(commune, deskName);
       }
-      if (detail) {
-        detail.placeholder = isBureau
-          ? 'Ex. Agence de Birtouta [Guepex]'
-          : 'Rue, quartier, repère…';
-      }
+      return;
+    }
+    if (event.target.id === 'editOrderWilaya') {
+      const wilayaId = event.target.value;
+      await loadOrderEditCommunes(wilayaId, '');
+      const commune = $('#editOrderCommune')?.selectedOptions[0]?.value || '';
+      await loadOrderEditCenters(commune, '');
+      return;
+    }
+    if (event.target.id === 'editOrderCommune') {
+      await loadOrderEditCenters(event.target.value, '');
       return;
     }
     if (event.target.id === 'editOrderForceTotal' && !event.target.checked) {
