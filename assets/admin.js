@@ -30,7 +30,7 @@
     yesterday: 'Hier',
     dayBefore: 'Avant-hier',
     week: 'Cette semaine',
-    '30d': '30 derniers jours',
+    month: 'Ce mois-ci',
     all: 'Tout / Depuis le début',
     custom: 'Période personnalisée',
   };
@@ -43,8 +43,8 @@
     token: localStorage.getItem(TOKEN_KEY) || '',
     data: null,
     section: 'dashboard',
-    period: '30d',
-    chartMode: '7d',
+    period: 'week',
+    chartMode: 'week',
     customFrom: '',
     customTo: '',
     orderStatus: 'all',
@@ -108,6 +108,41 @@
       ' · ' +
       date.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })
     );
+  }
+
+  // Les dates de commande sont enregistrées par le backend en heure
+  // d'Algérie (Africa/Algiers, UTC+1 toute l'année). On garde ce fuseau
+  // pour l'édition afin de ne pas décaler la date affichée / enregistrée.
+  const ORDER_TIME_ZONE = 'Africa/Algiers';
+
+  function datetimeLocalValue(iso) {
+    if (!iso) return '';
+    const date = new Date(iso);
+    if (Number.isNaN(date.getTime())) return '';
+    const parts = new Intl.DateTimeFormat('en-GB', {
+      timeZone: ORDER_TIME_ZONE,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hourCycle: 'h23',
+    }).formatToParts(date);
+    const pick = (type) => {
+      const part = parts.find((entry) => entry.type === type);
+      return part ? part.value : '';
+    };
+    return `${pick('year')}-${pick('month')}-${pick('day')}T${pick(
+      'hour'
+    )}:${pick('minute')}`;
+  }
+
+  function datetimeLocalToIso(value) {
+    const text = String(value || '').trim();
+    if (!text) return null;
+    const normalized = text.length === 16 ? `${text}:00` : text;
+    const date = new Date(`${normalized}+01:00`);
+    return Number.isNaN(date.getTime()) ? null : date.toISOString();
   }
 
   function timeAgo(iso) {
@@ -571,15 +606,26 @@
       return { from: day, to: dayEnd, label: PERIODS[admin.period] };
     }
     if (admin.period === 'week') {
-      // Semaine stricte du dimanche 00:00 jusqu'à aujourd'hui (ou samedi).
+      // Semaine calendaire en cours : lundi 00:00 → dimanche 23:59:59.999.
       const start = new Date(now);
-      start.setDate(start.getDate() - start.getDay());
+      start.setDate(start.getDate() - ((start.getDay() + 6) % 7));
       start.setHours(0, 0, 0, 0);
-      return { from: start, to: end, label: PERIODS.week };
+      const weekEnd = new Date(start);
+      weekEnd.setDate(start.getDate() + 6);
+      weekEnd.setHours(23, 59, 59, 999);
+      return { from: start, to: weekEnd, label: PERIODS.week };
+    }
+    if (admin.period === 'month') {
+      // Mois en cours : du 1er 00:00 au dernier jour 23:59:59.999 (local).
+      const start = new Date(now);
+      start.setDate(1);
+      start.setHours(0, 0, 0, 0);
+      const monthEnd = new Date(now.getFullYear(), now.getMonth() + 1, 0);
+      monthEnd.setHours(23, 59, 59, 999);
+      return { from: start, to: monthEnd, label: PERIODS.month };
     }
     const start = new Date(now);
-    if (admin.period === 'today') start.setHours(0, 0, 0, 0);
-    else start.setDate(start.getDate() - 29), start.setHours(0, 0, 0, 0);
+    start.setHours(0, 0, 0, 0);
     return { from: start, to: end, label: PERIODS[admin.period] };
   }
 
@@ -635,6 +681,78 @@
   }
 
   /* ------------------------------------------------------------------ */
+  /* Compteurs animés                                                    */
+  /* ------------------------------------------------------------------ */
+
+  const counterMemory = new Map();
+  const counterFrames = new Map();
+  const reduceMotion =
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  function formatCounter(value, format, currency) {
+    const number = Number(value) || 0;
+    if (format === 'money') return money(number, currency);
+    if (format === 'percent') return Math.round(number) + ' %';
+    if (format === 'plain') return Math.round(number).toLocaleString('fr-FR');
+    return String(Math.round(number));
+  }
+
+  // Anime un nombre depuis l'ancienne valeur affichée (mémoire par clé)
+  // jusqu'à la nouvelle valeur cible, avec un easing doux.
+  function animateCounter(node, key, from, to, format, currency) {
+    // Annule l'éventuelle animation précédente de la même valeur (l'ancien
+    // nœud peut avoir été remplacé par un nouveau rendu).
+    const pending = key ? counterFrames.get(key) : 0;
+    if (pending) cancelAnimationFrame(pending);
+    if (node._counterFrame) cancelAnimationFrame(node._counterFrame);
+    const target = Number(to) || 0;
+    const start = Number(from) || 0;
+    const write = (value) => {
+      node.textContent = formatCounter(value, format, currency);
+    };
+    if (reduceMotion || Math.abs(target - start) < 0.5) {
+      write(target);
+      counterMemory.set(key, target);
+      if (key) counterFrames.delete(key);
+      return;
+    }
+    const duration = 700;
+    const startedAt = performance.now();
+    write(start);
+    counterMemory.set(key, start);
+    const tick = (now) => {
+      const progress = Math.min(1, (now - startedAt) / duration);
+      const eased = 1 - Math.pow(1 - progress, 3);
+      const value = start + (target - start) * eased;
+      write(value);
+      counterMemory.set(key, value);
+      if (progress < 1) {
+        node._counterFrame = requestAnimationFrame(tick);
+        if (key) counterFrames.set(key, node._counterFrame);
+      } else {
+        node._counterFrame = 0;
+        if (key) counterFrames.delete(key);
+        write(target);
+        counterMemory.set(key, target);
+      }
+    };
+    node._counterFrame = requestAnimationFrame(tick);
+    if (key) counterFrames.set(key, node._counterFrame);
+  }
+
+  function initCounters(scope) {
+    $$('[data-count]', scope || document).forEach((node) => {
+      const key = node.dataset.countKey || '';
+      const target = Number(node.dataset.count) || 0;
+      const format = node.dataset.countFormat || 'int';
+      const currency = node.dataset.countCurrency || undefined;
+      const from = key && counterMemory.has(key) ? counterMemory.get(key) : 0;
+      animateCounter(node, key, from, target, format, currency);
+    });
+  }
+
+  /* ------------------------------------------------------------------ */
   /* Rendu global                                                        */
   /* ------------------------------------------------------------------ */
 
@@ -664,6 +782,106 @@
     ordersPill.textContent = newOrders;
     messagesPill.hidden = !newMessages;
     messagesPill.textContent = newMessages;
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Onglets glissants (filter tabs)                                     */
+  /* ------------------------------------------------------------------ */
+
+  const filterGliderMemory = {};
+
+  function filterTabsKey(bar) {
+    if (bar.querySelector('[data-action="order-status"]')) return 'orders';
+    if (bar.querySelector('[data-action="message-filter"]')) return 'messages';
+    if (bar.querySelector('[data-action="chart-mode"]')) return 'chart';
+    return bar.id || bar.className || 'filter-tabs';
+  }
+
+  function scrollFilterTabIntoView(bar, active, smooth) {
+    const left = active.offsetLeft;
+    const right = left + active.offsetWidth;
+    const viewLeft = bar.scrollLeft;
+    const viewRight = viewLeft + bar.clientWidth;
+    if (left < viewLeft) {
+      const target = Math.max(0, left - 8);
+      if (smooth) bar.scrollTo({ left: target, behavior: 'smooth' });
+      else bar.scrollLeft = target;
+    } else if (right > viewRight) {
+      const target = right - bar.clientWidth + 8;
+      if (smooth) bar.scrollTo({ left: target, behavior: 'smooth' });
+      else bar.scrollLeft = target;
+    }
+  }
+
+  function initFilterTabGliders() {
+    $$('.filter-tabs, .chart-switch').forEach((bar) => {
+      const key = filterTabsKey(bar);
+      let glider = Array.from(bar.children).find((child) =>
+        child.classList.contains('filter-glider')
+      );
+      if (!glider) {
+        glider = document.createElement('span');
+        glider.className = 'filter-glider';
+        glider.setAttribute('aria-hidden', 'true');
+        bar.insertBefore(glider, bar.firstChild);
+      }
+      const active = bar.querySelector('.filter-tab.active, button.active');
+      if (!active) {
+        glider.style.opacity = '0';
+        delete filterGliderMemory[key];
+        return;
+      }
+      const target = {
+        x: active.offsetLeft,
+        y: active.offsetTop,
+        width: active.offsetWidth,
+        height: active.offsetHeight,
+      };
+      const previous = filterGliderMemory[key];
+      const moved =
+        previous &&
+        (previous.x !== target.x ||
+          previous.y !== target.y ||
+          previous.width !== target.width ||
+          previous.height !== target.height);
+
+      if (moved) {
+        // On repart de l'ancienne position puis on anime vers la nouvelle :
+        // l'indicateur suit le clic même quand la barre est reconstruite.
+        // Le reflow forcé déclenche la transition CSS sans dépendre de rAF
+        // (qui peut être ralenti dans un onglet en arrière-plan).
+        glider.style.transition = 'none';
+        glider.style.width = previous.width + 'px';
+        glider.style.height = previous.height + 'px';
+        glider.style.transform = `translate(${previous.x}px, ${previous.y}px)`;
+        glider.style.opacity = '1';
+        void glider.offsetWidth;
+        glider.style.transition = '';
+        glider.style.width = target.width + 'px';
+        glider.style.height = target.height + 'px';
+        glider.style.transform = `translate(${target.x}px, ${target.y}px)`;
+      } else {
+        glider.style.transition = 'none';
+        glider.style.width = target.width + 'px';
+        glider.style.height = target.height + 'px';
+        glider.style.transform = `translate(${target.x}px, ${target.y}px)`;
+        glider.style.opacity = '1';
+        void glider.offsetWidth;
+        glider.style.transition = '';
+      }
+      filterGliderMemory[key] = target;
+      scrollFilterTabIntoView(bar, active, Boolean(moved));
+    });
+  }
+
+  let filterGliderResizeFrame = 0;
+
+  function scheduleFilterTabGliders() {
+    if (filterGliderResizeFrame) cancelAnimationFrame(filterGliderResizeFrame);
+    filterGliderResizeFrame = requestAnimationFrame(() => {
+      filterGliderResizeFrame = 0;
+      initFilterTabGliders();
+    });
   }
 
   function render() {
@@ -706,6 +924,8 @@
   function renderDashboard() {
     const s = stats();
     const stock = s.stock;
+    const stockTotal = Number(stock.total) || 0;
+    const stockLow = Number(stock.low) || 0;
     const counts = orderStatusCounts();
     const recent = s.list.slice(0, 6);
     const threshold = Number(settings().lowStockThreshold) || stock.threshold || 5;
@@ -742,46 +962,50 @@
       <div class="stat-grid">
         <article class="stat-card">
           <div class="stat-top">
-            <div><div class="stat-label">Chiffre d’affaires</div><div class="stat-value">${money(
+            <div><div class="stat-label">Chiffre d’affaires</div><div class="stat-value" data-count="${s.revenue}" data-count-format="money" data-count-key="kpi-revenue">${money(
               s.revenue
             )}</div></div>
             <span class="stat-icon"><svg class="icon"><use href="#a-chart"></use></svg></span>
           </div>
-          <div class="stat-foot"><strong>${s.active.length}</strong> commande${
+          <div class="stat-foot"><strong data-count="${s.active.length}" data-count-key="kpi-revenue-count">${s.active.length}</strong> commande${
             s.active.length > 1 ? 's' : ''
           } validée${s.active.length > 1 ? 's' : ''} · ${esc(bounds().label)}</div>
         </article>
         <article class="stat-card">
           <div class="stat-top">
-            <div><div class="stat-label">Commandes</div><div class="stat-value">${s.list.length}</div></div>
+            <div><div class="stat-label">Commandes</div><div class="stat-value" data-count="${s.list.length}" data-count-key="kpi-orders">${s.list.length}</div></div>
             <span class="stat-icon"><svg class="icon"><use href="#a-receipt"></use></svg></span>
           </div>
-          <div class="stat-foot"><strong>${s.newOrders}</strong> nouvelle${
+          <div class="stat-foot"><strong data-count="${s.newOrders}" data-count-key="kpi-orders-new">${s.newOrders}</strong> nouvelle${
             s.newOrders > 1 ? 's' : ''
           } à traiter</div>
         </article>
         <article class="stat-card">
           <div class="stat-top">
-            <div><div class="stat-label">Panier moyen</div><div class="stat-value">${money(
+            <div><div class="stat-label">Panier moyen</div><div class="stat-value" data-count="${s.average}" data-count-format="money" data-count-key="kpi-average">${money(
               s.average
             )}</div></div>
             <span class="stat-icon"><svg class="icon"><use href="#a-tag"></use></svg></span>
           </div>
-          <div class="stat-foot"><strong>${s.delivered.length}</strong> livrée${
+          <div class="stat-foot"><strong data-count="${s.delivered.length}" data-count-key="kpi-delivered">${s.delivered.length}</strong> livrée${
             s.delivered.length > 1 ? 's' : ''
-          } · ${money(s.deliveredRevenue)} encaissés</div>
+          } · <span data-count="${s.deliveredRevenue}" data-count-format="money" data-count-key="kpi-delivered-revenue">${money(
+            s.deliveredRevenue
+          )}</span> encaissés</div>
         </article>
         <article class="stat-card">
           <div class="stat-top">
             <div><div class="stat-label">Stock total</div><div class="stat-value">${
-              stock.synced ? stock.total : '—'
+              stock.synced
+                ? `<span data-count="${stockTotal}" data-count-key="kpi-stock">${stockTotal}</span>`
+                : '—'
             }</div></div>
             <span class="stat-icon"><svg class="icon"><use href="#a-stock"></use></svg></span>
           </div>
           <div class="stat-foot">${
             stock.synced
-              ? `<strong>${stock.low}</strong> variante${
-                  stock.low > 1 ? 's' : ''
+              ? `<strong data-count="${stockLow}" data-count-key="kpi-stock-low">${stockLow}</strong> variante${
+                  stockLow > 1 ? 's' : ''
                 } en alerte (≤ ${threshold})`
               : 'Stock indisponible'
           }</div>
@@ -793,22 +1017,29 @@
           <section class="panel">
             <div class="panel-head chart-panel-head">
               <div><h3>Chiffre d’affaires</h3><div class="panel-sub">${
-                admin.chartMode === 'year'
+                admin.chartMode === 'week'
+                  ? 'Cette semaine, jour par jour'
+                  : admin.chartMode === 'year'
                   ? 'Cette année, mois par mois'
-                  : '7 derniers jours, jour par jour'
+                  : 'Les dernières années, année par année'
               }</div></div>
               <div class="panel-head-actions">
                 <div class="chart-switch" role="tablist" aria-label="Vue du graphique">
                   <button type="button" class="${
-                    admin.chartMode === '7d' ? 'active' : ''
-                  }" data-action="chart-mode" data-mode="7d" role="tab" aria-selected="${
-                    admin.chartMode === '7d'
-                  }">7 derniers jours</button>
+                    admin.chartMode === 'week' ? 'active' : ''
+                  }" data-action="chart-mode" data-mode="week" role="tab" aria-selected="${
+                    admin.chartMode === 'week'
+                  }">Cette semaine</button>
                   <button type="button" class="${
                     admin.chartMode === 'year' ? 'active' : ''
                   }" data-action="chart-mode" data-mode="year" role="tab" aria-selected="${
                     admin.chartMode === 'year'
                   }">Cette année</button>
+                  <button type="button" class="${
+                    admin.chartMode === 'years' ? 'active' : ''
+                  }" data-action="chart-mode" data-mode="years" role="tab" aria-selected="${
+                    admin.chartMode === 'years'
+                  }">Les dernières années</button>
                 </div>
                 <button class="panel-link" data-action="section" data-section="orders">Tout voir</button>
               </div>
@@ -872,9 +1103,10 @@
                       const percent = s.list.length
                         ? Math.round((count / s.list.length) * 100)
                         : 0;
+                      const slug = statusSlug(status);
                       return `<div><div class="category-bar-top"><span>${esc(
                         status
-                      )}</span><span>${count} · ${percent}%</span></div><div class="category-bar-track"><div class="category-bar-fill" style="width:${percent}%"></div></div></div>`;
+                      )}</span><span><span data-count="${count}" data-count-key="status-count-${slug}">${count}</span> · <span data-count="${percent}" data-count-key="status-percent-${slug}">${percent}</span>%</span></div><div class="category-bar-track"><div class="category-bar-fill" style="width:${percent}%"></div></div></div>`;
                     }).join('')}</div>`
                   : emptyInline('Aucune donnée sur cette période.')
               }
@@ -907,17 +1139,41 @@
         }
       });
     }
+    initFilterTabGliders();
+    initCounters();
   }
 
   function chartHtml(mode) {
     if (mode === 'year') return yearChartHtml();
+    if (mode === 'years') return yearsChartHtml();
+    return weekChartHtml();
+  }
 
-    const days = [];
+  function chartBarHtml(entry, max, keyPrefix, index) {
+    const value = Math.round(Number(entry.value) || 0);
+    return `<div class="chart-col">
+          <strong${
+            value
+              ? ` data-count="${value}" data-count-format="plain" data-count-key="${keyPrefix}-${index}"`
+              : ''
+          }>${value ? value.toLocaleString('fr-FR') : ''}</strong>
+          <div class="chart-bar-wrap"><div class="chart-bar" style="height:${
+            value ? Math.max(6, Math.round((value / max) * 100)) : 3
+          }%"></div></div>
+          <small>${esc(entry.label)}</small>
+        </div>`;
+  }
+
+  function weekChartHtml() {
     const now = new Date();
-    for (let index = 6; index >= 0; index -= 1) {
-      const date = new Date(now);
-      date.setDate(now.getDate() - index);
-      date.setHours(0, 0, 0, 0);
+    const start = new Date(now);
+    // Lundi de la semaine calendaire en cours.
+    start.setDate(start.getDate() - ((start.getDay() + 6) % 7));
+    start.setHours(0, 0, 0, 0);
+    const days = [];
+    for (let index = 0; index < 7; index += 1) {
+      const date = new Date(start);
+      date.setDate(start.getDate() + index);
       days.push({
         label: date.toLocaleDateString('fr-FR', { weekday: 'short' }),
         key: localDayKey(date),
@@ -938,16 +1194,29 @@
     });
     const max = Math.max(...days.map((day) => day.value), 1);
     return `<div class="chart-bars">${days
-      .map(
-        (day) => `<div class="chart-col">
-          <strong>${day.value ? Math.round(day.value).toLocaleString('fr-FR') : ''}</strong>
-          <div class="chart-bar-wrap"><div class="chart-bar" style="height:${
-            day.value ? Math.max(6, Math.round((day.value / max) * 100)) : 3
-          }%"></div></div>
-          <small>${esc(day.label)}</small>
-        </div>`
-      )
+      .map((day, index) => chartBarHtml(day, max, 'chart-week', index))
       .join('')}</div>`;
+  }
+
+  function yearsChartHtml() {
+    const current = new Date().getFullYear();
+    const columns = [];
+    for (let offset = 5; offset >= 0; offset -= 1) {
+      columns.push({ year: current - offset, label: String(current - offset), value: 0 });
+    }
+    orders().forEach((order) => {
+      if (!order.date || isTerminalStatus(order.status)) return;
+      const orderDate = new Date(order.date);
+      if (Number.isNaN(orderDate.getTime())) return;
+      const column = columns.find(
+        (entry) => entry.year === orderDate.getFullYear()
+      );
+      if (column) column.value += Number(order.total) || 0;
+    });
+    const max = Math.max(...columns.map((column) => column.value), 1);
+    return `<div class="chart-scroll"><div class="chart-bars chart-years">${columns
+      .map((column, index) => chartBarHtml(column, max, 'chart-years', index))
+      .join('')}</div></div>`;
   }
 
   function yearChartHtml() {
@@ -987,17 +1256,7 @@
     });
     const max = Math.max(...months.map((month) => month.value), 1);
     return `<div class="chart-scroll"><div class="chart-bars chart-year">${months
-      .map(
-        (month) => `<div class="chart-col">
-          <strong>${month.value ? Math.round(month.value).toLocaleString('fr-FR') : ''}</strong>
-          <div class="chart-bar-wrap"><div class="chart-bar" style="height:${
-            month.value
-              ? Math.max(6, Math.round((month.value / max) * 100))
-              : 3
-          }%"></div></div>
-          <small>${esc(month.label)}</small>
-        </div>`
-      )
+      .map((month, index) => chartBarHtml(month, max, 'chart-year', index))
       .join('')}</div></div>`;
   }
 
@@ -1085,7 +1344,7 @@
     $('#adminContent').innerHTML = `
       ${sheetsBanner()}
       <div class="page-greeting">
-        <div><h2>Commandes</h2><p>${list.length} commande${
+        <div><h2>Commandes</h2><p><span data-count="${list.length}" data-count-key="orders-page-count">${list.length}</span> commande${
           list.length > 1 ? 's' : ''
         } · ${esc(bounds().label)}${
           yalidineStatus().lastSync
@@ -1121,19 +1380,23 @@
           <div class="filter-tabs">
             <button class="filter-tab ${
               admin.orderStatus === 'all' ? 'active' : ''
-            }" data-action="order-status" data-status="all">Toutes (${periodOrders().length})</button>
+            }" data-action="order-status" data-status="all">Toutes (<span data-count="${
+              periodOrders().length
+            }" data-count-key="orders-tab-all">${periodOrders().length}</span>)</button>
             ${STATUSES.map(
               (status) =>
                 `<button class="filter-tab ${
                   admin.orderStatus === status ? 'active' : ''
                 }" data-action="order-status" data-status="${status}">${esc(
                   status
-                )} (${counts[status] || 0})</button>`
+                )} (<span data-count="${counts[status] || 0}" data-count-key="orders-tab-${statusSlug(
+                  status
+                )}">${counts[status] || 0}</span>)</button>`
             ).join('')}
           </div>
         </div>
         <div class="admin-toolbar-right">
-          <span class="badge-total">${list.length} résultat${
+          <span class="badge-total"><span data-count="${list.length}" data-count-key="orders-badge-total">${list.length}</span> résultat${
             list.length > 1 ? 's' : ''
           }</span>
         </div>
@@ -1174,6 +1437,8 @@
       });
     }
     filterOrderRows();
+    initFilterTabGliders();
+    initCounters();
   }
 
   function emptyOrders() {
@@ -1518,13 +1783,31 @@
       order.totalOverride === true || Math.abs(computed - order.total) > 0.01;
     const total = forceTotal ? order.total : computed;
     const detail = delivery.isStopdesk ? '' : delivery.detail;
+    const dateValue = datetimeLocalValue(order.date);
+    const trackingValue = order.tracking || '';
 
     openModal(
       `<div class="modal-head">
         <h2>Modifier ${esc(order.id)}</h2>
         <p>Corrigez les articles, les montants et les informations de livraison.</p>
       </div>
-      <form id="orderEditForm" class="modal-body" data-row="${order.row}" novalidate>
+      <form id="orderEditForm" class="modal-body" data-row="${
+        order.row
+      }" data-original-date="${esc(dateValue)}" data-original-tracking="${esc(
+        trackingValue
+      )}" novalidate>
+        <div class="form-section">
+          <div class="form-section-head"><div><h3>Commande</h3><p>Date de la commande et numéro de suivi éventuel.</p></div></div>
+          <div class="form-grid">
+            <div class="field"><label for="editOrderDate">Date de commande</label><input id="editOrderDate" type="datetime-local" value="${esc(
+              dateValue
+            )}"></div>
+            <div class="field"><label for="editOrderTracking">Tracking / Numéro de suivi</label><input id="editOrderTracking" value="${esc(
+              trackingValue
+            )}" maxlength="80" placeholder="Ex. YAL-…"></div>
+          </div>
+        </div>
+
         <div class="form-section">
           <div class="form-section-head"><div><h3>Client &amp; livraison</h3><p>Nom, téléphone et adresse utilisés pour la livraison.</p></div></div>
           <div class="form-grid">
@@ -1976,6 +2259,22 @@
       ? Number($('#editOrderTotal').value) || 0
       : Math.round((itemsSubtotal(items, unitPrice) + deliveryFee) * 100) / 100;
 
+    const dateInput = $('#editOrderDate');
+    const dateValue = dateInput ? dateInput.value : '';
+    const trackingInput = $('#editOrderTracking');
+    const trackingValue = trackingInput ? trackingInput.value.trim() : '';
+
+    let orderDate = null;
+    if (dateValue && dateValue !== form.dataset.originalDate) {
+      orderDate = datetimeLocalToIso(dateValue);
+      if (!orderDate) {
+        toast('La date de commande est invalide.', 'error');
+        return;
+      }
+    }
+    const trackingChanged =
+      trackingValue !== (form.dataset.originalTracking || '');
+
     try {
       const body = {
         name,
@@ -1986,6 +2285,8 @@
         deliveryFee,
         totalOverride: forceTotal,
       };
+      if (orderDate) body.date = orderDate;
+      if (trackingChanged) body.tracking = trackingValue;
       if (orderEditItemsDirty) {
         body.items = items;
         body.products = serializeItems(items);
@@ -2060,7 +2361,7 @@
 
     $('#adminContent').innerHTML = `
       <div class="page-greeting">
-        <div><h2>Boîte de réception</h2><p>${unread} message${
+        <div><h2>Boîte de réception</h2><p><span data-count="${unread}" data-count-key="messages-unread-title">${unread}</span> message${
           unread > 1 ? 's' : ''
         } non lu${unread > 1 ? 's' : ''}</p></div>
         <button class="btn btn-outline btn-sm" data-action="mark-all-read" ${
@@ -2073,15 +2374,19 @@
           <div class="filter-tabs">
             <button class="filter-tab ${
               admin.messageFilter === 'all' ? 'active' : ''
-            }" data-action="message-filter" data-filter="all">Tous (${messages().length})</button>
+            }" data-action="message-filter" data-filter="all">Tous (<span data-count="${
+              messages().length
+            }" data-count-key="messages-tab-all">${messages().length}</span>)</button>
             <button class="filter-tab ${
               admin.messageFilter === 'unread' ? 'active' : ''
-            }" data-action="message-filter" data-filter="unread">Non lus (${unread})</button>
+            }" data-action="message-filter" data-filter="unread">Non lus (<span data-count="${unread}" data-count-key="messages-tab-unread">${unread}</span>)</button>
             <button class="filter-tab ${
               admin.messageFilter === 'read' ? 'active' : ''
-            }" data-action="message-filter" data-filter="read">Lus (${
+            }" data-action="message-filter" data-filter="read">Lus (<span data-count="${
               messages().length - unread
-            })</button>
+            }" data-count-key="messages-tab-read">${
+              messages().length - unread
+            }</span>)</button>
           </div>
         </div>
       </div>
@@ -2097,6 +2402,9 @@
               </div>
             </div></div>`
       }`;
+
+    initFilterTabGliders();
+    initCounters();
   }
 
   function messageCard(message) {
@@ -2988,7 +3296,9 @@
       return;
     }
     if (action === 'chart-mode') {
-      admin.chartMode = target.dataset.mode === 'year' ? 'year' : '7d';
+      admin.chartMode = ['week', 'year', 'years'].includes(target.dataset.mode)
+        ? target.dataset.mode
+        : 'week';
       renderDashboard();
       return;
     }
@@ -3267,6 +3577,13 @@
   $('#adminConfirmOverlay').addEventListener('click', (event) => {
     if (event.target === $('#adminConfirmOverlay')) resolveConfirm(false);
   });
+
+  window.addEventListener('resize', scheduleFilterTabGliders);
+  window.addEventListener('orientationchange', scheduleFilterTabGliders);
+  if (document.fonts && document.fonts.ready) {
+    document.fonts.ready.then(scheduleFilterTabGliders).catch(() => {});
+  }
+
   document.addEventListener('keydown', (event) => {
     if (event.key !== 'Escape') return;
     if (confirmResolve) resolveConfirm(false);
