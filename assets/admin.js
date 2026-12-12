@@ -30,6 +30,7 @@
     yesterday: 'Hier',
     dayBefore: 'Avant-hier',
     week: 'Cette semaine',
+    lastWeek: 'Semaine dernière',
     month: 'Ce mois-ci',
     all: 'Tout / Depuis le début',
     custom: 'Période personnalisée',
@@ -462,6 +463,11 @@
     }
     try {
       admin.data = await api('/admin/bootstrap');
+      // Le backend trie déjà par date, mais on garantit l'ordre côté client
+      // afin qu'une date modifiée repositionne toujours la commande.
+      if (admin.data && Array.isArray(admin.data.orders)) {
+        sortOrdersByDate(admin.data.orders);
+      }
       render();
       updateChrome();
       maybeSyncYalidine();
@@ -615,6 +621,16 @@
       weekEnd.setHours(23, 59, 59, 999);
       return { from: start, to: weekEnd, label: PERIODS.week };
     }
+    if (admin.period === 'lastWeek') {
+      // Semaine précédente : lundi 00:00 → dimanche 23:59:59.999 (local).
+      const start = new Date(now);
+      start.setDate(start.getDate() - ((start.getDay() + 6) % 7) - 7);
+      start.setHours(0, 0, 0, 0);
+      const weekEnd = new Date(start);
+      weekEnd.setDate(start.getDate() + 6);
+      weekEnd.setHours(23, 59, 59, 999);
+      return { from: start, to: weekEnd, label: PERIODS.lastWeek };
+    }
     if (admin.period === 'month') {
       // Mois en cours : du 1er 00:00 au dernier jour 23:59:59.999 (local).
       const start = new Date(now);
@@ -678,6 +694,42 @@
 
   function findOrder(row) {
     return orders().find((order) => String(order.row) === String(row));
+  }
+
+  // Horodatage d'une commande, utilisé partout pour le tri et les périodes
+  // (une seule source de vérité : order.date).
+  function orderTimestamp(order) {
+    if (!order || !order.date) return 0;
+    const time = new Date(order.date).getTime();
+    return Number.isFinite(time) ? time : 0;
+  }
+
+  // Tri chronologique : plus récente d'abord, puis numéro de ligne
+  // décroissant pour départager deux commandes à la même date.
+  function sortOrdersByDate(list) {
+    list.sort((a, b) => {
+      const diff = orderTimestamp(b) - orderTimestamp(a);
+      if (diff) return diff;
+      return (Number(b.row) || 0) - (Number(a.row) || 0);
+    });
+    return list;
+  }
+
+  // Applique immédiatement la commande renvoyée par l'API (optimiste), la
+  // replace au bon endroit puis recalcule KPI, graphique et listes sans
+  // attendre un aller-retour réseau supplémentaire.
+  function applyOrderUpdate(updatedOrder) {
+    if (!admin.data || !updatedOrder) return false;
+    if (!Array.isArray(admin.data.orders)) admin.data.orders = [];
+    const list = admin.data.orders;
+    const index = list.findIndex(
+      (order) => String(order.row) === String(updatedOrder.row)
+    );
+    if (index === -1) list.push(updatedOrder);
+    else list[index] = updatedOrder;
+    sortOrdersByDate(list);
+    render();
+    return true;
   }
 
   /* ------------------------------------------------------------------ */
@@ -2299,6 +2351,10 @@
         toast(result.warnings.join(' '), 'error');
       } else {
         toast('Commande mise à jour ✓');
+        // Applique tout de suite la version confirmée par l'API : la date et
+        // le tracking ne réapparaissent pas avec leur ancienne valeur, et la
+        // commande se replace dans la bonne période / le bon ordre.
+        applyOrderUpdate(result.order);
       }
       closeModal();
       await loadData(true);
@@ -2332,6 +2388,7 @@
         toast(result.warnings.join(' '), 'error');
       } else {
         toast('Statut mis à jour ✓');
+        applyOrderUpdate(result.order);
       }
       await loadData(true);
     } catch (error) {
@@ -2933,6 +2990,7 @@
         toast(result.warnings.join(' '), 'error');
       } else {
         toast('Commande mise à jour ✓');
+        applyOrderUpdate(result.order);
       }
       closeModal();
       await loadData(true);
